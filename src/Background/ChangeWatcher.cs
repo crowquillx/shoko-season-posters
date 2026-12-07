@@ -1,15 +1,20 @@
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Shoko.Abstractions.Config;
 using Shoko.Abstractions.Core.Services;
 using Shoko.Abstractions.Metadata.Services;
 
 namespace Shoko.SeasonPosters.Background;
 
-/// <summary>Runs an automatic pass shortly after TMDB links or groups change, grouping bursts of changes into one pass.</summary>
+/// <summary>
+/// Runs an automatic pass shortly after TMDB links or groups change, or the settings are saved, grouping bursts of
+/// changes into one pass. Settings can be saved from the review page or from Shoko's own settings form.
+/// </summary>
 public sealed class ChangeWatcher(
     IMetadataLinkingService linking,
     IShokoGroupManager groups,
     ISystemService system,
+    ConfigurationProvider<SeasonPostersConfiguration> configuration,
     PosterService posters,
     LogoService logos,
     ILogger<ChangeWatcher> logger) : IHostedService, IDisposable
@@ -25,6 +30,7 @@ public sealed class ChangeWatcher(
         groups.SeriesMoved += OnChanged;
         groups.GroupsRecreated += OnChanged;
         system.Started += OnChanged;
+        configuration.Saved += OnChanged;
         return Task.CompletedTask;
     }
 
@@ -34,6 +40,7 @@ public sealed class ChangeWatcher(
         groups.SeriesMoved -= OnChanged;
         groups.GroupsRecreated -= OnChanged;
         system.Started -= OnChanged;
+        configuration.Saved -= OnChanged;
         _timer?.Change(Timeout.Infinite, Timeout.Infinite);
         await _stopping.CancelAsync().ConfigureAwait(false);
     }

@@ -94,13 +94,17 @@ public class ApiController(
         => JsonResult(ToDto(posters.Latest ?? await posters.ScanAsync(cancellationToken).ConfigureAwait(false)));
 
     /// <summary>
-    /// The plugin's settings. Shoko's web UI has no settings form for plugins that are not providers, so the review
-    /// page edits them. The Jellyfin API key is never sent back, only whether one is stored.
+    /// The plugin's settings, for the review page. Only newer Shoko web UIs have a settings form for plugins that are
+    /// not providers, so the review page edits them too. The Jellyfin API key is never sent back, only whether one is
+    /// stored.
     /// </summary>
     [HttpGet("settings")]
     public ContentResult GetSettings() => JsonResult(ToDto(configuration.Load()));
 
-    /// <summary>Saves the settings. Scan again afterwards to plan with them.</summary>
+    /// <summary>
+    /// Saves the settings. Scan again afterwards to see the plan with them straight away; the change watcher also
+    /// starts a pass a little later.
+    /// </summary>
     [HttpPut("settings")]
     public ActionResult SaveSettings([FromBody] SettingsBody body)
     {
@@ -140,9 +144,9 @@ public class ApiController(
         if (errors.Count > 0)
             return BadRequest(string.Join(" ", errors.Select(pair => $"{pair.Key}: {string.Join(", ", pair.Value)}")));
 
-        return configuration.Save(settings)
-            ? Content(JsonSerializer.Serialize(ToDto(settings), Json), "application/json")
-            : Problem("The settings could not be saved. Check the server log.");
+        // Save returns false when nothing changed, which is not a failure. A real failure throws.
+        configuration.Save(settings);
+        return Content(JsonSerializer.Serialize(ToDto(settings), Json), "application/json");
     }
 
     [HttpPost("scan")]
