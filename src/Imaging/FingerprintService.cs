@@ -60,7 +60,10 @@ public sealed class FingerprintService
     /// Fingerprints the posters given as uniqueness key to image ID, skipping ones already known or that failed
     /// before. Returns how many were added.
     /// </summary>
-    public async Task<int> AddAsync(IReadOnlyDictionary<Guid, Guid> wanted, CancellationToken cancellationToken)
+    /// <param name="wanted">The posters, as uniqueness key to image ID.</param>
+    /// <param name="cancellationToken">Cancels the work.</param>
+    /// <param name="progress">Where to report how many of the posters to fingerprint are done, or null.</param>
+    public async Task<int> AddAsync(IReadOnlyDictionary<Guid, Guid> wanted, CancellationToken cancellationToken, IProgress<decimal>? progress = null)
     {
         ArgumentNullException.ThrowIfNull(wanted);
         if (_decoderMissing)
@@ -77,12 +80,17 @@ public sealed class FingerprintService
             return 0;
 
         var added = 0;
+        var done = 0;
+        var range = new ProgressRange(progress);
+        range.Report(0);
         var options = new ParallelOptions { MaxDegreeOfParallelism = Parallelism, CancellationToken = cancellationToken };
         await Parallel.ForEachAsync(todo, options, async (pair, token) =>
         {
             var fingerprint = await ReadAsync(pair.Value, token).ConfigureAwait(false);
+            int finished;
             lock (_lock)
             {
+                finished = ++done;
                 if (fingerprint is null)
                 {
                     _failed.Add(pair.Key);
@@ -93,6 +101,8 @@ public sealed class FingerprintService
                     added++;
                 }
             }
+
+            range.Report(finished, todo.Length);
         }).ConfigureAwait(false);
 
         if (added > 0)

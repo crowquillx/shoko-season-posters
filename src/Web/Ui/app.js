@@ -747,7 +747,7 @@
 
     el.settings.replaceChildren(
       make('h2', { textContent: 'Settings' }),
-      make('p', { textContent: 'These apply to every show. Shoko\'s own settings pages do not show this plugin\'s settings, so they live here.' }),
+      make('p', { textContent: 'These apply to every show. Newer Shoko web UIs also show them under the plugin\'s cog in Plugin Management, and saving there scans again within a few minutes.' }),
       make('div', { className: 'settings-grid' }, ...rows),
       settings.jellyfinApiKeySet
         ? make('div', { className: 'setting check' }, make('label', { htmlFor: clearKey.id, textContent: 'Remove the stored Jellyfin API key' }), clearKey)

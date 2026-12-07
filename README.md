@@ -44,7 +44,9 @@ Nothing changes until you press Apply, unless you turn on **Apply automatically*
 
 ## Settings
 
-Open **Settings** at the top of the **Poster review** page (Shoko's Settings → Plugins → Season Posters → Poster review). Shoko's web UI only shows settings forms for providers and renamers, so this plugin's settings live on its own page. Saving scans again with the new settings. The Jellyfin API key is never shown again once saved.
+Open **Settings** at the top of the **Poster review** page (Shoko's Settings → Plugins → Season Posters → Poster review). Saving scans again with the new settings. The Jellyfin API key is never shown again once saved.
+
+Newer Shoko web UIs, from the `v2.6.2` dailies, also open these settings from the cog beside the plugin in Settings → Plugin Management. Saving there starts a scan after two quiet minutes, and the review page shows the new plan once it finishes. Older web UIs only show settings forms for providers and renamers.
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -134,10 +136,10 @@ Both appear in Shoko's scheduled actions, where you can change when they run.
 
 | Action | Default | What it does |
 |---|---|---|
-| Scan Season Posters | Every 6 hours | Updates the plan, and applies it when automatic apply is on. Sets [logos](#logos). |
+| Scan Season Posters | Every 6 hours | Updates the plan, and applies it when automatic apply is on. Sets [logos](#logos). Shows its progress on its queue job. |
 | Restore Jellyfin Show Posters | Every 15 minutes | Uploads a show poster again if a refresh replaced it. |
 
-Changes to TMDB links or groups also start a scan after two quiet minutes.
+Changes to TMDB links or groups, and saved settings, also start a scan after two quiet minutes.
 
 ## Known limits
 

@@ -37,12 +37,12 @@ public sealed class PosterService(
 
     public LibraryPlan? Latest => _latest;
 
-    public async Task<LibraryPlan> ScanAsync(CancellationToken cancellationToken)
+    public async Task<LibraryPlan> ScanAsync(CancellationToken cancellationToken, IProgress<decimal>? progress = null)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await ScanCoreAsync(cancellationToken).ConfigureAwait(false);
+            return await ScanCoreAsync(cancellationToken, new ProgressRange(progress)).ConfigureAwait(false);
         }
         finally
         {
@@ -51,35 +51,43 @@ public sealed class PosterService(
     }
 
     /// <summary>Runs on a schedule or after a change: applies when the admin enabled that, and otherwise only refreshes the plan.</summary>
-    public async Task RunAutomaticPassAsync(CancellationToken cancellationToken)
+    public async Task RunAutomaticPassAsync(CancellationToken cancellationToken, IProgress<decimal>? progress = null)
     {
         if (configuration.Load().AutoApply)
-            await ApplyAsync(null, cancellationToken).ConfigureAwait(false);
+            await ApplyAsync(null, cancellationToken, progress).ConfigureAwait(false);
         else
-            await ScanAsync(cancellationToken).ConfigureAwait(false);
+            await ScanAsync(cancellationToken, progress).ConfigureAwait(false);
     }
 
-    public async Task<ApplyResult> ApplyAsync(IReadOnlySet<string>? showKeys, CancellationToken cancellationToken)
+    public async Task<ApplyResult> ApplyAsync(IReadOnlySet<string>? showKeys, CancellationToken cancellationToken, IProgress<decimal>? progress = null)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var plan = await ScanCoreAsync(cancellationToken).ConfigureAwait(false);
+            // Planning and setting posters take most of the time; the rest is quick unless many posters need downloading.
+            var steps = new ProgressRange(progress);
+            var plan = await ScanCoreAsync(cancellationToken, steps.Part(0, 60)).ConfigureAwait(false);
             var shows = showKeys is null ? plan.Shows : plan.Shows.Where(show => showKeys.Contains(show.Key)).ToArray();
+            var decisions = shows.SelectMany(show => show.Series).Where(item => item.Action is DecisionAction.SetPreferred).ToArray();
+            var setting = steps.Part(60, 85);
             var changed = 0;
             var failed = 0;
-            foreach (var decision in shows.SelectMany(show => show.Series).Where(item => item.Action is DecisionAction.SetPreferred))
+            foreach (var decision in decisions)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (await SetPreferredAsync(decision.SeriesId, decision.ImageId!.Value).ConfigureAwait(false))
                     changed++;
                 else
                     failed++;
+                setting.Report(changed + failed, decisions.Length);
             }
 
+            steps.Report(85);
             var showPostersFailed = await RecordShowPostersAsync(shows, cancellationToken).ConfigureAwait(false);
+            steps.Report(90);
             var (uploaded, uploadFailed) = await jellyfin.SyncAsync(shows, cancellationToken).ConfigureAwait(false);
-            await ScanCoreAsync(cancellationToken).ConfigureAwait(false);
+            steps.Report(95);
+            await ScanCoreAsync(cancellationToken, steps.Part(95, 100)).ConfigureAwait(false);
             logger.LogInformation(
                 "Season Posters applied {Changed} posters ({Failed} failed), recorded show posters ({ShowPostersFailed} could not be downloaded) and uploaded {Uploaded} show posters to Jellyfin ({UploadFailed} failed).",
                 changed, failed, showPostersFailed, uploaded, uploadFailed);
@@ -244,14 +252,21 @@ public sealed class PosterService(
                 .ToArray());
     }
 
-    private async Task<LibraryPlan> ScanCoreAsync(CancellationToken cancellationToken)
+    /// <param name="cancellationToken">Cancels the scan.</param>
+    /// <param name="progress">
+    /// Where to report how far the scan is, or null. Fingerprinting takes nearly all of a first scan. Most of it is in
+    /// the first round, so each round gets four fifths of what is left.
+    /// </param>
+    private async Task<LibraryPlan> ScanCoreAsync(CancellationToken cancellationToken, ProgressRange? progress = null)
     {
+        progress?.Report(0);
         var settings = configuration.Load();
         var options = new PlanOptions(
             PosterRanking.ParseLanguages(settings.PosterLanguages),
             settings.MinimumSeasonSharePercent,
             PosterRanking.ParseLanguages(settings.ShowPosterLanguages));
         var shows = store.Read(library.ReadShows);
+        var roundStart = 0m;
         for (var round = 1; ; round++)
         {
             var lookalikes = new FingerprintLookalikes(fingerprints.Find, settings.Lookalikes);
@@ -265,13 +280,17 @@ public sealed class PosterService(
                 plans[show.Key] = PosterPlanner.Plan(show, options, lookalikes, decided);
 
             var plan = new LibraryPlan(DateTimeOffset.UtcNow, shows.Select(show => plans[show.Key]).ToArray());
+            var roundEnd = roundStart + ((100 - roundStart) * 0.8m);
             if (lookalikes.Missing.Count == 0
                 || round == MaxLookalikeRounds
-                || await fingerprints.AddAsync(lookalikes.Missing, cancellationToken).ConfigureAwait(false) == 0)
+                || await fingerprints.AddAsync(lookalikes.Missing, cancellationToken, progress?.Part(roundStart, roundEnd)).ConfigureAwait(false) == 0)
             {
                 _latest = plan;
+                progress?.Report(100);
                 return plan;
             }
+
+            roundStart = roundEnd;
         }
     }
 

@@ -131,7 +131,7 @@ public sealed class ShokoLibrary(
         return new SeriesFacts(
             series.LocalID,
             series.Title,
-            AirDate(series),
+            AirDate(series.AirDate),
             series.Type is AnimeType.Movie,
             seasons,
             movies,
@@ -173,6 +173,9 @@ public sealed class ShokoLibrary(
     /// <summary>Lets the review page show a poster Shoko has not downloaded, at a size suited to a thumbnail where the source offers one.</summary>
     private string? RemotePreview(IImage image) => RemoteImages.Url(images, image, "w342");
 
-    private static DateOnly? AirDate(IShokoSeries series)
-        => series.AirDate is { } date && DateOnly.TryParse(date.ToString(), out var parsed) ? parsed : null;
+    /// <summary>
+    /// A series' air date as a full date. Shoko may only know the year, or the year and month, which count from their
+    /// first day, so such an entry still sorts among its group instead of after every dated one.
+    /// </summary>
+    internal static DateOnly? AirDate(PartialDateOnly? date) => date?.ToDateOnly();
 }
