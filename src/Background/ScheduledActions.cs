@@ -15,9 +15,11 @@ public class ScanPostersAction(PosterService posters, LogoService logos) : ISche
 
     public IReadOnlyList<ActionTrigger> DefaultTriggers => [ActionTrigger.Every(TimeSpan.FromHours(6))];
 
+    /// <summary>Reports progress on the queue job: the first scan with lookalike checks can take a few minutes.</summary>
     public async Task Execute(IProgress<decimal> progress, CancellationToken token)
     {
-        await posters.RunAutomaticPassAsync(token).ConfigureAwait(false);
+        var steps = new ProgressRange(progress);
+        await posters.RunAutomaticPassAsync(token, steps.Part(0, 90)).ConfigureAwait(false);
         await logos.ApplyAsync(token).ConfigureAwait(false);
     }
 }
