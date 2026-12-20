@@ -58,7 +58,7 @@ jobs:
             echo "Run: $RUN_URL"
             echo
             echo '```'
-            grep -E 'error|\[FAIL\]|Failed!|missing|^  (type|member) ' check-output.txt | sort -u | head -50
+            grep -E 'error|\[FAIL\]|Failed!|incompatible|^  (type|member|implement|constant) ' check-output.txt | sort -u | head -50
             echo '```'
           } > issue.md
           gh issue create --title "$title" --body-file issue.md
