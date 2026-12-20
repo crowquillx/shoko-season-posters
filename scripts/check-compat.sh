@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks the plugin against other builds of Shoko.Abstractions: the oldest it supports by default, or the versions
 # given. For each one the tests must pass when compiled against it, and the plugin, built against the version it
-# ships with, must find every Shoko.Abstractions type and member it uses in it.
+# ships with, must find every Shoko.Abstractions type and member it uses in it, have nothing new to implement, and
+# find the same constant and enum values it was compiled with.
 #
 #   scripts/check-compat.sh                    # the floor in Directory.Build.props
 #   scripts/check-compat.sh 6.0.0-alpha.150    # other builds
@@ -15,6 +16,14 @@ versions=("$@")
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+# Downloads a build of Shoko.Abstractions and prints the path of its DLL.
+fetch() {
+  curl -fsSL -o "$work/$1.nupkg" \
+    "https://api.nuget.org/v3-flatcontainer/shoko.abstractions/$1/shoko.abstractions.$1.nupkg"
+  unzip -p "$work/$1.nupkg" 'lib/net10.0/Shoko.Abstractions.dll' > "$work/Shoko.Abstractions-$1.dll"
+  echo "$work/Shoko.Abstractions-$1.dll"
+}
+
 dlls=()
 for version in "${versions[@]}"; do
   echo "::group::Tests compiled against Shoko.Abstractions $version"
@@ -22,13 +31,12 @@ for version in "${versions[@]}"; do
   dotnet build Shoko.SeasonPosters.slnx -c Release --no-incremental "-p:ShokoAbstractionsVersion=$version"
   dotnet test Shoko.SeasonPosters.slnx -c Release --no-build "-p:ShokoAbstractionsVersion=$version"
   echo "::endgroup::"
-  curl -fsSL -o "$work/$version.nupkg" \
-    "https://api.nuget.org/v3-flatcontainer/shoko.abstractions/$version/shoko.abstractions.$version.nupkg"
-  unzip -p "$work/$version.nupkg" 'lib/net10.0/Shoko.Abstractions.dll' > "$work/Shoko.Abstractions-$version.dll"
-  dlls+=("$work/Shoko.Abstractions-$version.dll")
+  dll="$(fetch "$version")"
+  dlls+=("$dll")
 done
 
 echo "::group::Build against Shoko.Abstractions $(prop ShokoAbstractionsVersion)"
 dotnet build src/Shoko.SeasonPosters.csproj -c Release --no-incremental
 echo "::endgroup::"
-dotnet run --project tools/AbiCheck -c Release -- src/bin/Release/net10.0/Shoko.SeasonPosters.dll "${dlls[@]}"
+built_against="$(fetch "$(prop ShokoAbstractionsVersion)")"
+dotnet run --project tools/AbiCheck -c Release -- src/bin/Release/net10.0/Shoko.SeasonPosters.dll "$built_against" "${dlls[@]}"
