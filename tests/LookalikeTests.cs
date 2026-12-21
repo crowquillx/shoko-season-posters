@@ -417,6 +417,50 @@ public class LookalikePlanningTests
     }
 
     [Fact]
+    public void ComparingMorePostersThanItKeepsGridsForGivesTheSameAnswers()
+    {
+        // Forty artworks, each plain, titled and re-encoded: more posters than grids are kept for, so arrays are reused.
+        var fingerprints = new Dictionary<Guid, PosterFingerprint>();
+        var posters = new List<PosterCandidate>();
+        for (var seed = 0; seed < 40; seed++)
+        {
+            var random = new Random(seed);
+            double a = 2 + (random.NextDouble() * 6), b = 2 + (random.NextDouble() * 6), c = random.NextDouble() * 6, d = random.NextDouble() * 6;
+            var plain = new byte[PosterFingerprint.Width * PosterFingerprint.Height];
+            for (var index = 0; index < plain.Length; index++)
+            {
+                var (row, column) = Math.DivRem(index, PosterFingerprint.Width);
+                plain[index] = (byte)(128 + (100 * Math.Sin((column / a) + c) * Math.Cos((row / b) + d)));
+            }
+
+            var titled = (byte[])plain.Clone();
+            for (var index = PosterFingerprint.Width; index < PosterFingerprint.Width * 4; index++)
+                titled[index] = (byte)(index % 3 == 0 ? 255 : 10);
+            var reencoded = plain.Select(value => (byte)Math.Clamp(value + random.Next(-2, 3), 0, 255)).ToArray();
+            foreach (var pixels in new[] { plain, titled, reencoded })
+            {
+                var poster = Poster(PosterKind.TmdbSeason);
+                posters.Add(poster);
+                fingerprints[poster.UniquenessKey] = new PosterFingerprint(pixels);
+            }
+        }
+
+        var lookalikes = new FingerprintLookalikes(fingerprints.GetValueOrDefault, LookalikePolicy.AvoidSameArtwork);
+        var seen = new HashSet<Likeness>();
+        foreach (var first in posters)
+        {
+            foreach (var second in posters.Where(second => second != first))
+            {
+                var expected = PosterFingerprint.Compare(fingerprints[first.UniquenessKey], fingerprints[second.UniquenessKey]);
+                Assert.Equal(expected, lookalikes.Compare(first, second));
+                seen.Add(expected);
+            }
+        }
+
+        Assert.Equal(3, seen.Count);
+    }
+
+    [Fact]
     public void SameImageOnlyPolicyTreatsOtherVersionsAsDifferent()
     {
         var art = new byte[PosterFingerprint.Width * PosterFingerprint.Height];

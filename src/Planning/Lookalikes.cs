@@ -50,8 +50,16 @@ public sealed class NoLookalikes : ILookalikes
 /// </summary>
 public sealed class FingerprintLookalikes(Func<Guid, PosterFingerprint?> find, LookalikePolicy policy) : ILookalikes
 {
+    /// <summary>
+    /// How many posters' grids are kept at once, at about 29 KB each. Posters are compared within a show, so this
+    /// covers nearly every show whole, and a larger show only makes some of its grids again.
+    /// </summary>
+    private const int GridsKept = 64;
+
     private readonly Dictionary<(Guid, Guid), Likeness> _compared = [];
     private readonly Dictionary<Guid, Guid> _missing = [];
+    private readonly Dictionary<Guid, float[]> _grids = [];
+    private readonly Stack<float[]> _spareGrids = [];
 
     /// <summary>Posters that were compared without a fingerprint, as uniqueness key to image ID.</summary>
     public IReadOnlyDictionary<Guid, Guid> Missing => _missing;
@@ -75,7 +83,15 @@ public sealed class FingerprintLookalikes(Func<Guid, PosterFingerprint?> find, L
             if (a is null || b is null)
                 return Likeness.Different;
 
-            likeness = _compared[pair] = PosterFingerprint.Compare(a, b);
+            // Make room for both before taking either, so the second cannot take the first's array.
+            if (_grids.Count > GridsKept - 2)
+            {
+                foreach (var grids in _grids.Values)
+                    _spareGrids.Push(grids);
+                _grids.Clear();
+            }
+
+            likeness = _compared[pair] = PosterFingerprint.Compare(Grids(first.UniquenessKey, a), Grids(second.UniquenessKey, b));
         }
 
         return policy is LookalikePolicy.AvoidSameImageOnly && likeness is Likeness.SameArtwork ? Likeness.Different : likeness;
@@ -85,6 +101,18 @@ public sealed class FingerprintLookalikes(Func<Guid, PosterFingerprint?> find, L
     {
         ArgumentNullException.ThrowIfNull(poster);
         return policy is LookalikePolicy.Off || Find(poster) is not null;
+    }
+
+    private float[] Grids(Guid key, PosterFingerprint fingerprint)
+    {
+        if (!_grids.TryGetValue(key, out var grids))
+        {
+            grids = _spareGrids.Count > 0 ? _spareGrids.Pop() : new float[PosterFingerprint.GridsLength];
+            fingerprint.FillGrids(grids);
+            _grids[key] = grids;
+        }
+
+        return grids;
     }
 
     private PosterFingerprint? Find(PosterCandidate poster)

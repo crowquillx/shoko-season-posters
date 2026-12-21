@@ -1,3 +1,5 @@
+using System.Numerics;
+
 namespace Shoko.SeasonPosters.Planning;
 
 /// <summary>How much one poster looks like another.</summary>
@@ -23,9 +25,10 @@ public enum Likeness
 /// re-encode scores about 0.01.
 /// </para>
 /// <para>
-/// A fingerprint holds only its pixels, and a comparison works out the grids it needs on the stack. Kept, the grids
-/// come to about 29 KB a poster, over thirty times the fingerprint, and a server holds a fingerprint for every poster
-/// it has checked until it restarts.
+/// A fingerprint holds only its pixels. The grids a comparison needs come to about 29 KB a poster, over thirty times
+/// the fingerprint, and a server holds a fingerprint for every poster it has checked until it restarts. So the grids
+/// go wherever the caller puts them: on the stack for one comparison, or in a few arrays that
+/// <see cref="FingerprintLookalikes"/> reuses while it compares a show's posters with each other.
 /// </para>
 /// </remarks>
 public sealed class PosterFingerprint
@@ -38,6 +41,7 @@ public sealed class PosterFingerprint
     private const int Cells = GridWidth * GridHeight;
     private const int Bands = 12;
     private const int RowsPerBand = GridHeight / Bands;
+    private const int CellsPerBand = RowsPerBand * GridWidth;
 
     /// <summary>A title or logo usually fills a horizontal band, so the worst bands are left out when comparing artwork.</summary>
     private const int IgnoredBands = 2;
@@ -48,8 +52,8 @@ public sealed class PosterFingerprint
     private static readonly double[] Zooms = [0.9, 0.8];
     private static readonly double[] Offsets = [0, 0.5, 1];
 
-    private static readonly Window Whole = new(1, 0, 0);
-    private static readonly Window[] ZoomedIn = [.. from zoom in Zooms from x in Offsets from y in Offsets select new Window(zoom, x, y)];
+    /// <summary>The whole poster, then each zoomed-in part of it.</summary>
+    private static readonly Window[] Windows = [new(1, 0, 0), .. from zoom in Zooms from x in Offsets from y in Offsets select new Window(zoom, x, y)];
 
     public PosterFingerprint(byte[] pixels)
     {
@@ -60,6 +64,9 @@ public sealed class PosterFingerprint
         Pixels = pixels;
     }
 
+    /// <summary>How many numbers <see cref="FillGrids"/> fills.</summary>
+    public static int GridsLength { get; } = Windows.Length * Cells;
+
     /// <summary>Grayscale values, row by row.</summary>
     public byte[] Pixels { get; }
 
@@ -67,47 +74,110 @@ public sealed class PosterFingerprint
     {
         ArgumentNullException.ThrowIfNull(first);
         ArgumentNullException.ThrowIfNull(second);
-        Span<float> firstWhole = stackalloc float[Cells];
-        Span<float> secondWhole = stackalloc float[Cells];
-        Whole.Sample(first.Pixels, firstWhole);
-        Whole.Sample(second.Pixels, secondWhole);
-        if (Distance(firstWhole, secondWhole, 0) < SameImageBelow)
-            return Likeness.SameImage;
-        if (Distance(firstWhole, secondWhole, IgnoredBands) < SameArtworkBelow)
-            return Likeness.SameArtwork;
-
-        Span<float> part = stackalloc float[Cells];
-        return ResemblesWithin(first, secondWhole, part) || ResemblesWithin(second, firstWhole, part) ? Likeness.SameArtwork : Likeness.Different;
+        Span<float> firstGrids = stackalloc float[GridsLength];
+        Span<float> secondGrids = stackalloc float[GridsLength];
+        first.FillGrids(firstGrids);
+        second.FillGrids(secondGrids);
+        return Compare(firstGrids, secondGrids);
     }
 
     /// <summary>
-    /// Whether some zoomed-in part of <paramref name="wider"/> matches the whole of the other poster.
-    /// <paramref name="part"/> is space to work in.
+    /// Compares two posters by the grids <see cref="FillGrids"/> made for them, which is several times quicker than
+    /// making the grids again for every poster a poster is compared with.
     /// </summary>
-    private static bool ResemblesWithin(PosterFingerprint wider, ReadOnlySpan<float> tighterWhole, Span<float> part)
+    public static Likeness Compare(ReadOnlySpan<float> firstGrids, ReadOnlySpan<float> secondGrids)
     {
-        foreach (var window in ZoomedIn)
+        if (firstGrids.Length != GridsLength || secondGrids.Length != GridsLength)
+            throw new ArgumentException($"A poster's grids are {GridsLength} numbers.");
+
+        var firstWhole = firstGrids[..Cells];
+        var secondWhole = secondGrids[..Cells];
+        Span<double> bands = stackalloc double[Bands];
+        for (var band = 0; band < Bands; band++)
+            bands[band] = BandDifference(firstWhole, secondWhole, band);
+        bands.Sort();
+        if (Mean(bands, 0) < SameImageBelow)
+            return Likeness.SameImage;
+        if (Mean(bands, IgnoredBands) < SameArtworkBelow)
+            return Likeness.SameArtwork;
+
+        return ResemblesWithin(firstGrids, secondWhole) || ResemblesWithin(secondGrids, firstWhole) ? Likeness.SameArtwork : Likeness.Different;
+    }
+
+    /// <summary>
+    /// Fills <paramref name="grids"/>, <see cref="GridsLength"/> long, with what a comparison needs of this poster:
+    /// the whole of it and each zoomed-in part, sampled onto the comparison grid.
+    /// </summary>
+    public void FillGrids(Span<float> grids)
+    {
+        if (grids.Length != GridsLength)
+            throw new ArgumentException($"A poster's grids are {GridsLength} numbers.", nameof(grids));
+
+        for (var index = 0; index < Windows.Length; index++)
+            Windows[index].Sample(Pixels, grids.Slice(index * Cells, Cells));
+    }
+
+    /// <summary>Whether some zoomed-in part of the poster with <paramref name="widerGrids"/> matches the whole of the other.</summary>
+    private static bool ResemblesWithin(ReadOnlySpan<float> widerGrids, ReadOnlySpan<float> tighterWhole)
+    {
+        for (var index = 1; index < Windows.Length; index++)
         {
-            window.Sample(wider.Pixels, part);
-            if (Distance(part, tighterWhole, IgnoredBands) < SameArtworkBelow)
+            if (IsSameArtwork(widerGrids.Slice(index * Cells, Cells), tighterWhole))
                 return true;
         }
 
         return false;
     }
 
-    /// <summary>The mean difference per cell, leaving out the <paramref name="ignored"/> most different bands.</summary>
-    private static double Distance(ReadOnlySpan<float> first, ReadOnlySpan<float> second, int ignored)
+    /// <summary>
+    /// Whether the mean difference per cell, leaving out the most different bands, is that of the same artwork. Most
+    /// grids are nothing alike, which shows within a few bands, so this stops once the bands so far rule a match out.
+    /// </summary>
+    private static bool IsSameArtwork(ReadOnlySpan<float> first, ReadOnlySpan<float> second)
     {
+        // The margin covers the rounding between this running total and the sorted one below, which decides.
+        const double RuledOutAbove = (SameArtworkBelow * (Bands - IgnoredBands) * CellsPerBand) + 1e-6;
         Span<double> bands = stackalloc double[Bands];
-        for (var index = 0; index < first.Length; index++)
-            bands[index / GridWidth / RowsPerBand] += Math.Abs(first[index] - second[index]);
+        Span<double> largest = stackalloc double[IgnoredBands];
+        var rest = 0.0;
+        for (var band = 0; band < Bands; band++)
+        {
+            // The new band takes its place among the largest so far, and whichever falls out joins the rest. The
+            // final total can only be more than the rest is now.
+            var leaving = bands[band] = BandDifference(first, second, band);
+            for (var index = 0; index < IgnoredBands; index++)
+            {
+                if (leaving > largest[index])
+                    (leaving, largest[index]) = (largest[index], leaving);
+            }
+
+            rest += leaving;
+            if (rest > RuledOutAbove)
+                return false;
+        }
 
         bands.Sort();
+        return Mean(bands, IgnoredBands) < SameArtworkBelow;
+    }
+
+    /// <summary>The total difference between two grids over one horizontal band.</summary>
+    private static double BandDifference(ReadOnlySpan<float> first, ReadOnlySpan<float> second, int band)
+    {
+        var from = first.Slice(band * CellsPerBand, CellsPerBand);
+        var to = second.Slice(band * CellsPerBand, CellsPerBand);
+        var total = 0.0;
+        for (var index = 0; index < from.Length; index++)
+            total += Math.Abs(from[index] - to[index]);
+        return total;
+    }
+
+    /// <summary>The mean difference per cell from band totals sorted smallest first, leaving out the <paramref name="ignored"/> largest.</summary>
+    private static double Mean(ReadOnlySpan<double> sortedBands, int ignored)
+    {
         var total = 0.0;
         for (var band = 0; band < Bands - ignored; band++)
-            total += bands[band];
-        return total / ((Bands - ignored) * RowsPerBand * GridWidth);
+            total += sortedBands[band];
+        return total / ((Bands - ignored) * CellsPerBand);
     }
 
     /// <summary>
@@ -157,7 +227,8 @@ public sealed class PosterFingerprint
                 var upper = pixels.Slice(_upper[row] * Width, Width);
                 var lower = pixels.Slice((_upper[row] + 1) * Width, Width);
                 var fy = _lowerShare[row];
-                for (var column = 0; column < GridWidth; column++)
+                var line = cells.Slice(row * GridWidth, GridWidth);
+                for (var column = 0; column < line.Length; column++)
                 {
                     var x = _left[column];
                     var fx = _rightShare[column];
@@ -166,7 +237,7 @@ public sealed class PosterFingerprint
                         + (upper[x + 1] * fx * (1 - fy))
                         + (lower[x] * (1 - fx) * fy)
                         + (lower[x + 1] * fx * fy));
-                    cells[(row * GridWidth) + column] = cell;
+                    line[column] = cell;
                     sum += cell;
                 }
             }
@@ -182,8 +253,15 @@ public sealed class PosterFingerprint
             var spread = MathF.Sqrt((float)(squares / Cells));
             if (spread < 1e-3f)
                 spread = 1;
-            foreach (ref var cell in cells)
-                cell = (cell - mean) / spread;
+
+            // Several cells at a time gives each cell the same value as one at a time would. The sums above would not.
+            var means = new Vector<float>(mean);
+            var spreads = new Vector<float>(spread);
+            var index = 0;
+            for (; index <= Cells - Vector<float>.Count; index += Vector<float>.Count)
+                ((new Vector<float>(cells[index..]) - means) / spreads).CopyTo(cells[index..]);
+            for (; index < Cells; index++)
+                cells[index] = (cells[index] - mean) / spread;
         }
     }
 }
