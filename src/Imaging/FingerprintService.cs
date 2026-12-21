@@ -20,7 +20,12 @@ public sealed class FingerprintService
 {
     public const string HttpClientName = "season-posters-fingerprints";
 
-    private const int Parallelism = 4;
+    /// <summary>
+    /// How many posters are worked on at once. Most of the time goes on waiting for a download, so this is more than
+    /// <see cref="Decodes"/>, which is what works the server.
+    /// </summary>
+    private const int Parallelism = 8;
+    private const int Decodes = 4;
     private const long MaxDownloadBytes = 20 * 1024 * 1024;
 
     private readonly IImageManager _images;
@@ -29,6 +34,7 @@ public sealed class FingerprintService
     private readonly string _path;
     private readonly Lock _lock = new();
     private readonly HashSet<Guid> _failed = [];
+    private readonly SemaphoreSlim _decoding = new(Decodes, Decodes);
     private Dictionary<Guid, PosterFingerprint>? _known;
     private volatile bool _decoderMissing;
 
@@ -125,7 +131,18 @@ public sealed class FingerprintService
             if (data is null && RemoteImages.Url(_images, image, "w185") is { } url)
                 data = await DownloadAsync(url, cancellationToken).ConfigureAwait(false);
 
-            return data is not null && Decode(data) is { } pixels ? new PosterFingerprint(pixels) : null;
+            if (data is null)
+                return null;
+
+            await _decoding.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return Decode(data) is { } pixels ? new PosterFingerprint(pixels) : null;
+            }
+            finally
+            {
+                _decoding.Release();
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
