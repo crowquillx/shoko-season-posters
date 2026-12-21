@@ -20,8 +20,6 @@ public sealed class FingerprintService
 {
     public const string HttpClientName = "season-posters-fingerprints";
 
-    /// <summary>Raise this when the fingerprint format changes, so stored fingerprints are made again.</summary>
-    private const int FormatVersion = 1;
     private const int Parallelism = 4;
     private const long MaxDownloadBytes = 20 * 1024 * 1024;
 
@@ -192,21 +190,7 @@ public sealed class FingerprintService
     {
         try
         {
-            if (!File.Exists(_path))
-                return [];
-
-            var stored = JsonSerializer.Deserialize<StoredFingerprints>(File.ReadAllText(_path));
-            if (stored?.Version != FormatVersion || stored.Fingerprints is null)
-                return [];
-
-            var known = new Dictionary<Guid, PosterFingerprint>();
-            foreach (var (key, value) in stored.Fingerprints)
-            {
-                if (PosterFingerprint.FromBase64(value) is { } fingerprint)
-                    known[key] = fingerprint;
-            }
-
-            return known;
+            return FingerprintStore.Read(_path);
         }
         catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException)
         {
@@ -219,26 +203,11 @@ public sealed class FingerprintService
     {
         try
         {
-            var stored = new StoredFingerprints
-            {
-                Version = FormatVersion,
-                Fingerprints = Known().ToDictionary(pair => pair.Key, pair => pair.Value.ToBase64()),
-            };
-            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-            var temporary = _path + ".tmp";
-            File.WriteAllText(temporary, JsonSerializer.Serialize(stored));
-            File.Move(temporary, _path, overwrite: true);
+            FingerprintStore.Write(_path, Known());
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             _logger.LogWarning(exception, "Season Posters could not store its fingerprints. They stay in memory until a restart.");
         }
-    }
-
-    private sealed class StoredFingerprints
-    {
-        public int Version { get; set; }
-
-        public Dictionary<Guid, string>? Fingerprints { get; set; }
     }
 }

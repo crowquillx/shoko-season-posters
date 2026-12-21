@@ -127,12 +127,21 @@ public class FingerprintTests
     }
 
     [Fact]
-    public void FingerprintSurvivesStorage()
+    public void ComparingLeavesNothingInMemory()
     {
-        var fingerprint = Fingerprint(Artwork(5));
-        Assert.Equal(fingerprint.Pixels, PosterFingerprint.FromBase64(fingerprint.ToBase64())!.Pixels);
-        Assert.Null(PosterFingerprint.FromBase64("not base64"));
-        Assert.Null(PosterFingerprint.FromBase64(Convert.ToBase64String(new byte[3])));
+        // Different artwork is the longest comparison: it tries every zoom and offset of both posters.
+        Likeness Compare(int seed) => PosterFingerprint.Compare(Fingerprint(WithTitle(Artwork(seed), 0.05, 0.14)), Fingerprint(WithTitle(Artwork(seed + 100), 0.05, 0.14)));
+        Assert.Equal(Likeness.Different, Compare(10));
+
+        // Posters that have not been compared before, so anything kept for a poster would be allocated now.
+        var first = Fingerprint(WithTitle(Artwork(11), 0.05, 0.14));
+        var second = Fingerprint(WithTitle(Artwork(111), 0.05, 0.14));
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var likeness = PosterFingerprint.Compare(first, second);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Equal(Likeness.Different, likeness);
+        Assert.Equal(0, allocated);
     }
 
     [Fact]
