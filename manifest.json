@@ -15,6 +15,24 @@
   "is_meta": false,
   "releases": [
     {
+      "version": "0.2.5",
+      "tag": "v0.2.5",
+      "released_at": "2026-12-22T00:31:22.6431747Z",
+      "channel": "Stable",
+      "is_meta": false,
+      "dependencies": [],
+      "archives": [
+        {
+          "runtime": "any",
+          "abstraction": "6.0.0",
+          "url": "https://github.com/crowquillx/shoko-season-posters/releases/download/v0.2.5/Shoko.SeasonPosters-v0.2.5.zip",
+          "checksum": "sha256:1c3398f31cfdbe3c0502d1d67ffe317d1929c82403786e54b74a0829377eb3fd",
+          "packed_size": 158072,
+          "unpacked_size": 418557
+        }
+      ]
+    },
+    {
       "version": "0.2.4",
       "tag": "v0.2.4",
       "released_at": "2026-12-21T21:02:18.9349077Z",
