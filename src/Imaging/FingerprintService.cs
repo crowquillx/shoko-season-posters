@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Shoko.Abstractions.Metadata.Image;
@@ -21,11 +22,23 @@ public sealed class FingerprintService
     public const string HttpClientName = "season-posters-fingerprints";
 
     /// <summary>
-    /// How many posters are worked on at once. Most of the time goes on waiting for a download, so this is more than
-    /// <see cref="Decodes"/>, which is what works the server.
+    /// How many thumbnails are requested from TMDB at once. A first scan is nearly all waiting for them: TMDB takes
+    /// about 0.2 s for one, however many are asked for. They share one HTTP/2 connection, since TMDB limits
+    /// connections, and servers commonly allow 100 requests on each.
     /// </summary>
-    private const int Parallelism = 8;
+    internal const int TmdbParallelism = 96;
+
+    /// <summary>
+    /// How many other posters are worked on at once: full-size files on disk, and sources that may not take kindly to
+    /// more, such as AniDB. Also the most connections to one server, for when HTTP/2 is not to be had.
+    /// </summary>
+    internal const int Parallelism = 8;
+
+    /// <summary>How many posters are decoded at once, which is what works the server.</summary>
     private const int Decodes = 4;
+    private const string TmdbImageHost = "image.tmdb.org";
+    private const int DownloadAttempts = 4;
+    private static readonly TimeSpan LongestRetryDelay = TimeSpan.FromSeconds(30);
     private const long MaxDownloadBytes = 20 * 1024 * 1024;
 
     private readonly IImageManager _images;
@@ -87,8 +100,22 @@ public sealed class FingerprintService
         var done = 0;
         var range = new ProgressRange(progress);
         range.Report(0);
-        var options = new ParallelOptions { MaxDegreeOfParallelism = Parallelism, CancellationToken = cancellationToken };
-        await Parallel.ForEachAsync(todo, options, async (pair, token) =>
+        var lanes = todo.ToLookup(pair => IsTmdbDownload(pair.Value));
+        await Task.WhenAll(RunAsync(lanes[true], TmdbParallelism), RunAsync(lanes[false], Parallelism)).ConfigureAwait(false);
+
+        if (added > 0)
+        {
+            lock (_lock)
+                Save();
+            _logger.LogDebug("Season Posters fingerprinted {Added} of {Wanted} posters.", added, todo.Length);
+        }
+
+        return added;
+
+        Task RunAsync(IEnumerable<KeyValuePair<Guid, Guid>> posters, int parallelism)
+            => Parallel.ForEachAsync(posters, new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = cancellationToken }, AddOneAsync);
+
+        async ValueTask AddOneAsync(KeyValuePair<Guid, Guid> pair, CancellationToken token)
         {
             var fingerprint = await ReadAsync(pair.Value, token).ConfigureAwait(false);
             int finished;
@@ -107,17 +134,15 @@ public sealed class FingerprintService
             }
 
             range.Report(finished, todo.Length);
-        }).ConfigureAwait(false);
-
-        if (added > 0)
-        {
-            lock (_lock)
-                Save();
-            _logger.LogDebug("Season Posters fingerprinted {Added} of {Wanted} posters.", added, todo.Length);
         }
-
-        return added;
     }
+
+    private bool IsTmdbDownload(Guid imageId)
+        => _images.GetImageByID(imageId) is { IsAvailable: false } image
+            && Uri.TryCreate(ThumbnailUrl(image), UriKind.Absolute, out var url)
+            && url.Host.Equals(TmdbImageHost, StringComparison.OrdinalIgnoreCase);
+
+    private string? ThumbnailUrl(IImage image) => RemoteImages.Url(_images, image, "w185");
 
     private async Task<PosterFingerprint?> ReadAsync(Guid imageId, CancellationToken cancellationToken)
     {
@@ -128,7 +153,7 @@ public sealed class FingerprintService
                 return null;
 
             var data = image.IsAvailable ? await ReadLocalAsync(image, cancellationToken).ConfigureAwait(false) : null;
-            if (data is null && RemoteImages.Url(_images, image, "w185") is { } url)
+            if (data is null && ThumbnailUrl(image) is { } url)
                 data = await DownloadAsync(url, cancellationToken).ConfigureAwait(false);
 
             if (data is null)
@@ -193,11 +218,27 @@ public sealed class FingerprintService
     private async Task<byte[]?> DownloadAsync(string url, CancellationToken cancellationToken)
     {
         var client = _http.CreateClient(HttpClientName);
-        using var response = await client.GetAsync(new Uri(url), HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength > MaxDownloadBytes)
-            return null;
+        for (var attempt = 1; ; attempt++)
+        {
+            TimeSpan delay;
+            using (var response = await client.GetAsync(new Uri(url), HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false))
+            {
+                if (response.IsSuccessStatusCode)
+                {
+                    return response.Content.Headers.ContentLength > MaxDownloadBytes
+                        ? null
+                        : await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+                }
 
-        return await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+                if (attempt == DownloadAttempts || response.StatusCode is not (HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable))
+                    return null;
+
+                // Waiting keeps this poster's place, so a source that asks for less soon gets less.
+                delay = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(1 << attempt);
+            }
+
+            await Task.Delay(delay < LongestRetryDelay ? delay : LongestRetryDelay, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private Dictionary<Guid, PosterFingerprint> Known()
