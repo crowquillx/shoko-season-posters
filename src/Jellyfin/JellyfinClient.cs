@@ -13,6 +13,12 @@ public sealed class JellyfinClient(HttpClient http)
 {
     private const int PageSize = 500;
 
+    /// <summary>
+    /// The most items <see cref="GetItemsByIdAsync"/> takes. They make a URL of about 3.4 KB, and Jellyfin refuses
+    /// URLs of more than 8 KB.
+    /// </summary>
+    internal const int IdsPerRequest = 100;
+
     public async Task<IReadOnlyList<JellyfinShow>> ListShowsAsync(string baseUrl, string apiKey, CancellationToken cancellationToken)
     {
         var shows = new List<JellyfinShow>();
@@ -31,6 +37,47 @@ public sealed class JellyfinClient(HttpClient http)
         var path = $"Items?Ids={Uri.EscapeDataString(itemId)}&Fields=ProviderIds&EnableImageTypes=Primary&EnableUserData=false";
         var page = await GetItemsAsync(baseUrl, apiKey, path, cancellationToken).ConfigureAwait(false);
         return page.Items.Count > 0 ? ToShow(page.Items[0]) : null;
+    }
+
+    /// <summary>
+    /// The given items that Jellyfin still has, by ID. An item Jellyfin does not know is left out. Anything but a
+    /// complete reply throws, so a missing item really is gone.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<string, JellyfinShow>> GetItemsByIdAsync(string baseUrl, string apiKey, IReadOnlyCollection<string> itemIds, CancellationToken cancellationToken)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(itemIds.Count, IdsPerRequest);
+        var ids = string.Join(',', itemIds.Select(Uri.EscapeDataString));
+        var path = $"Items?Ids={ids}&Fields=ProviderIds&EnableImageTypes=Primary&EnableUserData=false&Limit={IdsPerRequest}";
+        var page = await GetItemsAsync(baseUrl, apiKey, path, cancellationToken).ConfigureAwait(false);
+        if (page.TotalRecordCount > page.Items.Count)
+            throw new JsonException($"Jellyfin returned only {page.Items.Count} of {page.TotalRecordCount} items.");
+
+        var items = new Dictionary<string, JellyfinShow>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in page.Items)
+            items.TryAdd(item.Id, ToShow(item));
+        return items;
+    }
+
+    /// <summary>
+    /// Every show's specials season, by show ID. Jellyfin filters on the season number, which is several times faster
+    /// than listing every season. The number is checked here too, in case a version ignores the filter.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<string, JellyfinShow>> ListSpecialsAsync(string baseUrl, string apiKey, CancellationToken cancellationToken)
+    {
+        var specials = new Dictionary<string, JellyfinShow>();
+        for (var start = 0; ; start += PageSize)
+        {
+            var path = $"Items?IncludeItemTypes=Season&Recursive=true&IndexNumber=0&Fields=ProviderIds&EnableImageTypes=Primary&EnableUserData=false&StartIndex={start}&Limit={PageSize}";
+            var page = await GetItemsAsync(baseUrl, apiKey, path, cancellationToken).ConfigureAwait(false);
+            foreach (var item in page.Items)
+            {
+                if (item is { IndexNumber: 0, SeriesId: { } showId })
+                    specials.TryAdd(showId, ToShow(item));
+            }
+
+            if (page.Items.Count < PageSize)
+                return specials;
+        }
     }
 
     public async Task<IReadOnlyList<JellyfinShow>> ListSeasonsAsync(string baseUrl, string apiKey, string showId, CancellationToken cancellationToken)
@@ -58,7 +105,10 @@ public sealed class JellyfinClient(HttpClient http)
         using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         await using var body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        return await JsonSerializer.DeserializeAsync<ItemsPage>(body, cancellationToken: cancellationToken).ConfigureAwait(false) ?? new ItemsPage();
+        var page = await JsonSerializer.DeserializeAsync<ItemsPage>(body, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        // A reply without a list is an error and not an empty library.
+        return page?.Items is null ? throw new JsonException("Jellyfin returned no list of items.") : page;
     }
 
     private static Uri Url(string baseUrl, string path) => new($"{baseUrl.TrimEnd('/')}/{path}");
@@ -77,7 +127,10 @@ public sealed class JellyfinClient(HttpClient http)
     private sealed class ItemsPage
     {
         [JsonPropertyName("Items")]
-        public List<Item> Items { get; set; } = [];
+        public List<Item> Items { get; set; } = null!;
+
+        [JsonPropertyName("TotalRecordCount")]
+        public int TotalRecordCount { get; set; }
     }
 
     private sealed class Item
@@ -93,6 +146,9 @@ public sealed class JellyfinClient(HttpClient http)
 
         [JsonPropertyName("ImageTags")]
         public Dictionary<string, string>? ImageTags { get; set; }
+
+        [JsonPropertyName("SeriesId")]
+        public string? SeriesId { get; set; }
 
         [JsonPropertyName("IndexNumber")]
         public int? IndexNumber { get; set; }
