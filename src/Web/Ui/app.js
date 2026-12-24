@@ -810,17 +810,35 @@
     const flagged = plan.shows.filter((show) => show.showPosterNeedsReview).length + allSeries.filter((series) => series.needsReview).length;
     const pending = allSeries.filter((series) => series.action === 'SetPreferred').length + plan.shows.filter((show) => show.showPosterPending).length + plan.shows.filter((show) => show.specialsPosterPending).length;
     updateReasonFilter(allSeries);
-    el.summary.textContent = `${plan.shows.length} shows, ${flagged} need review, ${pending} changes pending. Showing ${Math.min(shows.length, visibleCount)} of ${shows.length}.`;
-    el.summary.classList.remove('error');
+    const showCount = () => {
+      el.summary.textContent = `${plan.shows.length} shows, ${flagged} need review, ${pending} changes pending. Showing ${Math.min(shows.length, visibleCount)} of ${shows.length}.`;
+      el.summary.classList.remove('error');
+    };
+    showCount();
     el.shows.replaceChildren(...shows.slice(0, visibleCount).map(renderShow));
-    if (shows.length > visibleCount) {
-      const more = make('button', { type: 'button', className: 'more', textContent: `Show ${Math.min(pageSize, shows.length - visibleCount)} more` });
-      more.addEventListener('click', () => {
-        visibleCount += pageSize;
-        render();
-      });
-      el.shows.append(more);
-    }
+    if (shows.length <= visibleCount) return;
+
+    const more = make('button', { type: 'button', className: 'more' });
+    const labelMore = () => { more.textContent = `Show ${Math.min(pageSize, shows.length - visibleCount)} more`; };
+    labelMore();
+    // Adds only the new shows, so the ones already listed keep their open choosers. Any other change goes through
+    // render(), which replaces this button along with the shows it was made for.
+    more.addEventListener('click', () => {
+      const added = shows.slice(visibleCount, visibleCount + pageSize).map(renderShow);
+      const hadFocus = document.activeElement === more;
+      visibleCount += pageSize;
+      more.before(...added);
+      if (shows.length > visibleCount) labelMore();
+      else more.remove();
+      showCount();
+      if (hadFocus) {
+        // Continue from the first new show. Its heading, not its first button, so a second Enter does nothing.
+        const heading = added[0].querySelector('h2');
+        heading.tabIndex = -1;
+        heading.focus({ preventScroll: true });
+      }
+    });
+    el.shows.append(more);
   }
 
   const settingFields = [
