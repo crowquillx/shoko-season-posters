@@ -47,6 +47,12 @@ public sealed class FingerprintService
     /// <summary>For asking again after no answer, when a server that is back answers soon.</summary>
     private static readonly TimeSpan RetryTimeout = TimeSpan.FromSeconds(10);
 
+    /// <summary>
+    /// How long an image may go without any more of it arriving. A slow connection shared by many downloads can take
+    /// longer than this for a whole one.
+    /// </summary>
+    internal TimeSpan StallTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
     private readonly IImageManager _images;
     private readonly IHttpClientFactory _http;
     private readonly ILogger<FingerprintService> _logger;
@@ -293,10 +299,7 @@ public sealed class FingerprintService
                 using var response = await _http.CreateClient(HttpClientName).GetAsync(address, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
                 if (response.IsSuccessStatusCode)
                 {
-                    timeout.CancelAfter(DownloadTimeout);
-                    var data = response.Content.Headers.ContentLength > MaxDownloadBytes
-                        ? null
-                        : await response.Content.ReadAsByteArrayAsync(timeout.Token).ConfigureAwait(false);
+                    var data = await ReadBodyAsync(response.Content, timeout).ConfigureAwait(false);
                     source.Answered();
                     return (data, Failure.Permanent);
                 }
@@ -327,6 +330,32 @@ public sealed class FingerprintService
                 return (null, Failure.Temporary);
 
             await Task.Delay(delay < LongestRetryDelay ? delay : LongestRetryDelay, _clock, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Reads an image for as long as it keeps arriving, or returns null when it is too large.</summary>
+    private async Task<byte[]?> ReadBodyAsync(HttpContent content, CancellationTokenSource timeout)
+    {
+        if (content.Headers.ContentLength > MaxDownloadBytes)
+            return null;
+
+        timeout.CancelAfter(StallTimeout);
+        var stream = await content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+        await using (stream.ConfigureAwait(false))
+        {
+            using var body = new MemoryStream((int)(content.Headers.ContentLength ?? 0));
+            var buffer = new byte[16 * 1024];
+            int read;
+            while ((read = await stream.ReadAsync(buffer, timeout.Token).ConfigureAwait(false)) > 0)
+            {
+                if (body.Length + read > MaxDownloadBytes)
+                    return null;
+
+                body.Write(buffer, 0, read);
+                timeout.CancelAfter(StallTimeout);
+            }
+
+            return body.ToArray();
         }
     }
 

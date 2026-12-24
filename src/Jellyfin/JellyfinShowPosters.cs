@@ -19,6 +19,12 @@ public sealed class JellyfinShowPosters(
     /// <summary>Up to this many shows, asking for each one's seasons is quicker than listing every specials season.</summary>
     internal const int FewShows = 5;
 
+    /// <summary>
+    /// How many failed requests a check answers by asking for half as many items. One item Jellyfin cannot return costs
+    /// about eight, and this stops a check from asking for everything one by one when Jellyfin can return nothing.
+    /// </summary>
+    internal const int MostSplits = 50;
+
     /// <summary>The upload record key of a show's specials season poster.</summary>
     internal static string SpecialsKey(string showKey) => $"{showKey}#specials";
 
@@ -150,10 +156,12 @@ public sealed class JellyfinShowPosters(
         var client = scope.ServiceProvider.GetRequiredService<JellyfinClient>();
         var uploaded = 0;
         var failed = 0;
-        for (var start = 0; start < uploads.Length; start += JellyfinClient.IdsPerRequest)
+        var left = uploads.Length;
+        var splits = 0;
+        var batches = new Stack<KeyValuePair<string, JellyfinUpload>[]>(uploads.Chunk(JellyfinClient.IdsPerRequest).Reverse());
+        while (batches.TryPop(out var batch))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var batch = uploads[start..Math.Min(start + JellyfinClient.IdsPerRequest, uploads.Length)];
             IReadOnlyDictionary<string, JellyfinShow> items;
             try
             {
@@ -164,19 +172,29 @@ public sealed class JellyfinShowPosters(
             {
                 if (StopsEverything(exception))
                 {
-                    logger.LogWarning(exception, "Season Posters stopped checking Jellyfin, with {Count} posters left for the next check.", uploads.Length - start);
-                    return (uploaded, failed + uploads.Length - start);
+                    logger.LogWarning(exception, "Season Posters stopped checking Jellyfin, with {Count} posters left for the next check.", left);
+                    return (uploaded, failed + left);
                 }
 
-                logger.LogWarning(exception, "Season Posters could not check {Count} posters in Jellyfin.", batch.Length);
+                // One item Jellyfin cannot return fails the whole request, so narrow it down to that item.
+                if (batch.Length > 1 && splits < MostSplits)
+                {
+                    splits++;
+                    batches.Push(batch[(batch.Length / 2)..]);
+                    batches.Push(batch[..(batch.Length / 2)]);
+                    continue;
+                }
+
+                logger.LogWarning(exception, "Season Posters could not check {Count} posters in Jellyfin, starting with item {ItemId}.", batch.Length, batch[0].Value.ItemId);
                 failed += batch.Length;
+                left -= batch.Length;
                 continue;
             }
 
-            for (var index = 0; index < batch.Length; index++)
+            foreach (var (showKey, upload) in batch)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var (showKey, upload) = batch[index];
+                left--;
                 if (!items.TryGetValue(upload.ItemId, out var item))
                 {
                     // An apply may have recorded another item since this check began.
@@ -200,7 +218,6 @@ public sealed class JellyfinShowPosters(
                 // Jellyfin is gone.
                 if (result is UploadResult.NoAnswer && !await AnswersAsync(client, url, key, upload.ItemId, cancellationToken).ConfigureAwait(false))
                 {
-                    var left = uploads.Length - start - index - 1;
                     logger.LogWarning("Season Posters lost Jellyfin while restoring posters, with {Count} left for the next check.", left);
                     return (uploaded, failed + left);
                 }

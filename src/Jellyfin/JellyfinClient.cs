@@ -14,6 +14,12 @@ public sealed class JellyfinClient(HttpClient http)
     private const int PageSize = 500;
 
     /// <summary>
+    /// Keeps lists in one order between pages, so none is skipped or listed twice. Specials seasons all have the same
+    /// name, so their show's name comes first.
+    /// </summary>
+    private const string PageOrder = "SortBy=SeriesSortName,SortName,DateCreated";
+
+    /// <summary>
     /// The most items <see cref="GetItemsByIdAsync"/> takes. They make a URL of about 3.4 KB, and Jellyfin refuses
     /// URLs of more than 8 KB.
     /// </summary>
@@ -24,7 +30,7 @@ public sealed class JellyfinClient(HttpClient http)
         var shows = new List<JellyfinShow>();
         for (var start = 0; ; start += PageSize)
         {
-            var path = $"Items?IncludeItemTypes=Series&Recursive=true&Fields=ProviderIds&EnableImageTypes=Primary&EnableUserData=false&StartIndex={start}&Limit={PageSize}";
+            var path = $"Items?IncludeItemTypes=Series&Recursive=true&{PageOrder}&Fields=ProviderIds&EnableImageTypes=Primary&EnableUserData=false&StartIndex={start}&Limit={PageSize}";
             var page = await GetItemsAsync(baseUrl, apiKey, path, cancellationToken).ConfigureAwait(false);
             shows.AddRange(page.Items.Select(ToShow));
             if (page.Items.Count < PageSize)
@@ -67,7 +73,7 @@ public sealed class JellyfinClient(HttpClient http)
         var specials = new Dictionary<string, JellyfinShow>();
         for (var start = 0; ; start += PageSize)
         {
-            var path = $"Items?IncludeItemTypes=Season&Recursive=true&IndexNumber=0&Fields=ProviderIds&EnableImageTypes=Primary&EnableUserData=false&StartIndex={start}&Limit={PageSize}";
+            var path = $"Items?IncludeItemTypes=Season&Recursive=true&IndexNumber=0&{PageOrder}&Fields=ProviderIds&EnableImageTypes=Primary&EnableUserData=false&StartIndex={start}&Limit={PageSize}";
             var page = await GetItemsAsync(baseUrl, apiKey, path, cancellationToken).ConfigureAwait(false);
             foreach (var item in page.Items)
             {
