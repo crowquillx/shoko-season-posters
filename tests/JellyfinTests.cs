@@ -23,7 +23,7 @@ public class JellyfinTests
     [Fact]
     public void FindsTheGroupsShow()
     {
-        var found = JellyfinShowPosters.FindShow([Show("a", "7", "1"), Show("b", "8", "2")], Plan(8, 2), new HashSet<int>());
+        var found = new JellyfinShowIndex([Show("a", "7", "1"), Show("b", "8", "2")]).Find(Plan(8, 2), new HashSet<int>());
 
         Assert.Equal("b", found?.Id);
     }
@@ -32,7 +32,7 @@ public class JellyfinTests
     public void SeparatedMovieShowIsNotMistakenForTheGroupsShow()
     {
         // With Shokofin's separate-movies setting, the movie's own show also carries the group's ID.
-        var found = JellyfinShowPosters.FindShow([Show("movie", "7", "3"), Show("real", "7", "1")], Plan(7, 1), new HashSet<int> { 3 });
+        var found = new JellyfinShowIndex([Show("movie", "7", "3"), Show("real", "7", "1")]).Find(Plan(7, 1), new HashSet<int> { 3 });
 
         Assert.Equal("real", found?.Id);
     }
@@ -40,7 +40,7 @@ public class JellyfinTests
     [Fact]
     public void AmbiguousShowsAreSkippedRatherThanGuessed()
     {
-        var found = JellyfinShowPosters.FindShow([Show("a", "7", "1"), Show("b", "7", "2")], Plan(7, 1), new HashSet<int>());
+        var found = new JellyfinShowIndex([Show("a", "7", "1"), Show("b", "7", "2")]).Find(Plan(7, 1), new HashSet<int>());
 
         Assert.Null(found);
     }
@@ -48,7 +48,7 @@ public class JellyfinTests
     [Fact]
     public void StandaloneShowMatchesOnSeries()
     {
-        var found = JellyfinShowPosters.FindShow([Show("a", "7", "1"), Show("b", "7", "2")], Plan(null, 2), new HashSet<int>());
+        var found = new JellyfinShowIndex([Show("a", "7", "1"), Show("b", "7", "2")]).Find(Plan(null, 2), new HashSet<int>());
 
         Assert.Equal("b", found?.Id);
     }

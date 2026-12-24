@@ -89,9 +89,31 @@ public class ApiController(
     private const long MaxUploadBytes = 50 * 1024 * 1024;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
+    /// <summary>
+    /// The plan without the posters to choose from, which are most of it: only how many there are, and the posters
+    /// the page shows. <see cref="GetAlternatives"/> has the rest.
+    /// </summary>
     [HttpGet("plan")]
-    public async Task<ContentResult> GetPlan(CancellationToken cancellationToken)
-        => JsonResult(ToDto(posters.Latest ?? await posters.ScanAsync(cancellationToken).ConfigureAwait(false)));
+    public async Task<ActionResult> GetPlan(CancellationToken cancellationToken)
+        => new CompressedJsonResult(ToDto(posters.Latest ?? await posters.ScanAsync(cancellationToken).ConfigureAwait(false)));
+
+    /// <summary>
+    /// The posters to choose from for one entry, or for the show or specials poster when there is no
+    /// <paramref name="seriesId"/>. They come from the latest plan, which may be newer than the one the page shows, so
+    /// the poster now in use is sent with them.
+    /// </summary>
+    [HttpGet("shows/{showKey}/alternatives")]
+    public async Task<ActionResult> GetAlternatives(
+        [FromRoute] string showKey,
+        [FromQuery] int? seriesId,
+        [FromQuery] bool specials,
+        CancellationToken cancellationToken)
+    {
+        var plan = posters.Latest ?? await posters.ScanAsync(cancellationToken).ConfigureAwait(false);
+        return AlternativesDto(plan, showKey, seriesId, specials) is { } found
+            ? new CompressedJsonResult(found)
+            : NotFound("This is no longer in the plan.");
+    }
 
     /// <summary>
     /// The plugin's settings, for the review page. Only newer Shoko web UIs have a settings form for plugins that are
@@ -150,8 +172,8 @@ public class ApiController(
     }
 
     [HttpPost("scan")]
-    public async Task<ContentResult> Scan(CancellationToken cancellationToken)
-        => JsonResult(ToDto(await posters.ScanAsync(cancellationToken).ConfigureAwait(false)));
+    public async Task<ActionResult> Scan(CancellationToken cancellationToken)
+        => new CompressedJsonResult(ToDto(await posters.ScanAsync(cancellationToken).ConfigureAwait(false)));
 
     [HttpPost("apply")]
     public async Task<ContentResult> Apply([FromBody] ApplyBody body, CancellationToken cancellationToken)
@@ -387,9 +409,44 @@ public class ApiController(
         };
     }
 
-    private static object ToDto(ShowPlan show, (Guid? Show, Guid? Specials) applied)
+    /// <summary>One entry's, show poster's or specials poster's alternatives, or null when the plan does not have it.</summary>
+    internal static object? AlternativesDto(LibraryPlan plan, string showKey, int? seriesId, bool specials)
+    {
+        if (plan.Shows.FirstOrDefault(show => show.Key == showKey) is not { } show)
+            return null;
+
+        if (seriesId is not null)
+        {
+            return show.Series.FirstOrDefault(series => series.SeriesId == seriesId) is { } series
+                ? new { series.ImageId, Posters = series.Alternatives.Select(ToDto) }
+                : null;
+        }
+
+        return specials
+            ? new { ImageId = show.SpecialsPosterImageId, Posters = (show.SpecialsPosterAlternatives ?? []).Select(ToDto) }
+            : new { ImageId = ShowPosterImageId(show), Posters = show.ShowPosterAlternatives.Select(ToDto) };
+    }
+
+    /// <summary>
+    /// What clients show for the show: its own poster, or in the other modes the main season's. A locked show poster
+    /// is the show's own whatever the mode.
+    /// </summary>
+    private static Guid? ShowPosterImageId(ShowPlan show)
+        => show.ShowMode is ShowPosterMode.JellyfinUpload || show.ShowPoster?.IsPinned == true
+            ? show.JellyfinPosterImageId
+            : show.Series.FirstOrDefault(series => series.SeriesId == show.MainSeriesId)?.ImageId;
+
+    private static object? FindPoster(IReadOnlyList<PosterCandidate>? posters, Guid? imageId)
+        => imageId is not null && posters?.FirstOrDefault(poster => poster.ImageId == imageId) is { } found ? ToDto(found) : null;
+
+    internal static object ToDto(ShowPlan show, (Guid? Show, Guid? Specials) applied)
     {
         var main = show.Series.FirstOrDefault(series => series.SeriesId == show.MainSeriesId);
+        var showPosterImageId = ShowPosterImageId(show);
+
+        // Without a specials poster of their own, clients show the main season's.
+        var mainOrFirst = main ?? show.Series.FirstOrDefault();
+        var specialsImageId = show.SpecialsPosterImageId ?? mainOrFirst?.ImageId;
         return new
         {
             show.Key,
@@ -400,10 +457,8 @@ public class ApiController(
             ShowMode = show.ShowMode.ToString(),
             ShowText = show.ShowText.ToString(),
             show.JellyfinPosterImageId,
-
-            // What clients show for the show: its own poster, or in the other modes the main season's.
-            // A locked show poster is the show's own whatever the mode.
-            ShowPosterImageId = show.ShowMode is ShowPosterMode.JellyfinUpload || show.ShowPoster?.IsPinned == true ? show.JellyfinPosterImageId : main?.ImageId,
+            ShowPosterImageId = showPosterImageId,
+            ShowPoster = FindPoster(show.ShowPosterAlternatives, showPosterImageId),
             ShowPosterSource = show.ShowMode is ShowPosterMode.JellyfinUpload || show.ShowPoster?.IsPinned == true
                 ? show.ShowPoster?.Source
                 : main is null ? null : $"Shared with {main.Title}",
@@ -419,9 +474,12 @@ public class ApiController(
             SpecialsPosterPinned = show.SpecialsPoster?.IsPinned == true,
             SpecialsPosterLooksLike = (show.SpecialsPoster?.LooksLike ?? []).Select(ToDto),
             SpecialsPosterPending = show.SpecialsPosterImageId is { } plannedSpecials && plannedSpecials != applied.Specials,
-            SpecialsPosterAlternatives = (show.SpecialsPosterAlternatives ?? []).Select(ToDto),
+            SpecialsPoster = show.HasSpecials
+                ? FindPoster(show.SpecialsPosterAlternatives, specialsImageId) ?? FindPoster(mainOrFirst?.Alternatives, specialsImageId)
+                : null,
+            SpecialsPosterAlternativeCount = show.SpecialsPosterAlternatives?.Count ?? 0,
             show.NeedsReview,
-            ShowPosterAlternatives = show.ShowPosterAlternatives.Select(ToDto),
+            ShowPosterAlternativeCount = show.ShowPosterAlternatives.Count,
             Series = show.Series.Select(series => new
             {
                 series.SeriesId,
@@ -435,7 +493,8 @@ public class ApiController(
                 Kind = series.Kind?.ToString(),
                 series.CurrentPreferredImageId,
                 LooksLike = series.LooksLike.Select(ToDto),
-                Alternatives = series.Alternatives.Select(ToDto),
+                Poster = FindPoster(series.Alternatives, series.ImageId),
+                AlternativeCount = series.Alternatives.Count,
             }),
         };
     }
@@ -452,5 +511,6 @@ public class ApiController(
         poster.Rating,
         poster.IsAvailable,
         poster.RemotePreviewUrl,
+        poster.ThumbnailUrl,
     };
 }

@@ -445,7 +445,7 @@ public class LookalikePlanningTests
             }
         }
 
-        var lookalikes = new FingerprintLookalikes(fingerprints.GetValueOrDefault, LookalikePolicy.AvoidSameArtwork);
+        var lookalikes = new FingerprintLookalikes(fingerprints.GetValueOrDefault, LookalikePolicy.AvoidSameArtwork) { GridsKept = 64 };
         var seen = new HashSet<Likeness>();
         foreach (var first in posters)
         {
@@ -480,6 +480,246 @@ public class LookalikePlanningTests
         Assert.Equal(Likeness.SameArtwork, new FingerprintLookalikes(Find, LookalikePolicy.AvoidSameArtwork).Compare(first, second));
         Assert.Equal(Likeness.Different, new FingerprintLookalikes(Find, LookalikePolicy.AvoidSameImageOnly).Compare(first, second));
         Assert.Equal(Likeness.Different, new FingerprintLookalikes(Find, LookalikePolicy.Off).Compare(first, second));
+    }
+}
+
+/// <summary>Comparisons kept between planning rounds and scans must never change a plan.</summary>
+public class KeptComparisonTests
+{
+    private static readonly PlanOptions Options = new(["en", "none", "ja"], 60);
+
+    [Theory]
+    [InlineData(1, 200)]
+    [InlineData(2, 200)]
+    [InlineData(3, 12)]
+    [InlineData(4, 12)]
+    [InlineData(5, 2)]
+    [InlineData(6, 2)]
+    public void PlansAreTheSameWithComparisonsKept(int seed, int artworks)
+    {
+        var random = new Random(seed);
+        var prints = new Dictionary<Guid, PosterFingerprint>();
+        IReadOnlyDictionary<(PosterFingerprint, PosterFingerprint), Likeness>? kept = null;
+        var known = new Dictionary<Guid, PosterFingerprint>();
+        var shows = Enumerable.Range(0, 4).Select(_ => Show(random, prints, random.Next(1, 25), artworks)).ToList();
+
+        // Each scan follows a change: another setting, a new show, or a poster fingerprinted again as another artwork.
+        foreach (var policy in new[] { LookalikePolicy.AvoidSameArtwork, LookalikePolicy.AvoidSameImageOnly, LookalikePolicy.Off, LookalikePolicy.AvoidSameArtwork, LookalikePolicy.AvoidSameArtwork })
+        {
+            var comparisons = new PosterComparisons(kept);
+            for (var round = 1; ; round++)
+            {
+                var expected = new ComparedAfresh(known, policy);
+                var actual = new FingerprintLookalikes(known.GetValueOrDefault, policy, comparisons);
+                foreach (var show in shows)
+                    Assert.Equal(Describe(PosterPlanner.Plan(show, Options, expected)), Describe(PosterPlanner.Plan(show, Options, actual)));
+
+                Assert.Equal(expected.Missing.Order(), actual.Missing.Keys.Order());
+                if (actual.Missing.Count == 0 || round == 6)
+                    break;
+                foreach (var key in actual.Missing.Keys)
+                    known[key] = prints[key];
+            }
+
+            kept = comparisons.Keep();
+            shows.Add(Show(random, prints, 5, artworks));
+            foreach (var key in known.Keys.Where(_ => random.Next(10) == 0).ToArray())
+                known[key] = Print(random.Next(artworks), random);
+        }
+    }
+
+    [Fact]
+    public void NextScanMakesOnlyNewComparisons()
+    {
+        var random = new Random(1);
+        var prints = new Dictionary<Guid, PosterFingerprint>();
+        var show = Show(random, prints, 20, 5);
+        var first = new PosterComparisons();
+        PosterPlanner.Plan(show, Options, new FingerprintLookalikes(prints.GetValueOrDefault, LookalikePolicy.AvoidSameArtwork, first));
+        Assert.NotEqual(0, first.Made);
+
+        var second = new PosterComparisons(first.Keep());
+        PosterPlanner.Plan(show, Options, new FingerprintLookalikes(prints.GetValueOrDefault, LookalikePolicy.AvoidSameArtwork, second));
+        Assert.Equal(0, second.Made);
+        Assert.Equal(first.Keep().Count, second.Keep().Count);
+
+        // What a scan did not use is dropped, so shows that left the library do not add up.
+        Assert.Empty(new PosterComparisons(second.Keep()).Keep());
+    }
+
+    [Fact]
+    public void PosterFingerprintedAgainIsComparedAgain()
+    {
+        var first = Poster(PosterKind.TmdbSeason);
+        var second = Poster(PosterKind.TmdbShow);
+        var known = new Dictionary<Guid, PosterFingerprint> { [first.UniquenessKey] = Print(1), [second.UniquenessKey] = Print(1) };
+        var comparisons = new PosterComparisons();
+        Assert.Equal(Likeness.SameImage, Compare());
+
+        // Both within a scan, where its grids are held too, and in the next.
+        known[second.UniquenessKey] = Print(2);
+        Assert.Equal(Likeness.Different, Compare());
+        comparisons = new PosterComparisons(comparisons.Keep());
+        known[second.UniquenessKey] = Print(1);
+        Assert.Equal(Likeness.SameImage, Compare());
+
+        Likeness Compare() => new FingerprintLookalikes(known.GetValueOrDefault, LookalikePolicy.AvoidSameArtwork, comparisons).Compare(first, second);
+    }
+
+    [Fact]
+    public void GridsAreMadeAgainForAPosterFingerprintedAgainDuringARound()
+    {
+        var first = Poster(PosterKind.TmdbSeason);
+        var second = Poster(PosterKind.TmdbShow);
+        var known = new Dictionary<Guid, PosterFingerprint> { [first.UniquenessKey] = Print(1), [second.UniquenessKey] = Print(1) };
+        var lookalikes = new FingerprintLookalikes(known.GetValueOrDefault, LookalikePolicy.AvoidSameArtwork);
+        Assert.Equal(Likeness.SameImage, lookalikes.Compare(first, second));
+        known[second.UniquenessKey] = Print(2);
+        Assert.Equal(Likeness.Different, lookalikes.Compare(first, second));
+    }
+
+    [Fact]
+    public void KeptComparisonsStayWithinTheirLimit()
+    {
+        // Adding made-up answers fills it without the time a quarter of a million comparisons take.
+        var prints = Enumerable.Range(0, 720).Select(_ => new PosterFingerprint(new byte[PosterFingerprint.Width * PosterFingerprint.Height])).ToArray();
+        var comparisons = new PosterComparisons();
+        for (var a = 0; a < prints.Length; a++)
+        {
+            for (var b = a + 1; b < prints.Length; b++)
+                comparisons.Add((prints[a], prints[b]), Likeness.SameArtwork);
+        }
+
+        Assert.True(comparisons.Made > PosterComparisons.MostKept);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var kept = comparisons.Keep();
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Equal(PosterComparisons.MostKept, kept.Count);
+        Assert.InRange(allocated, 1, 10_000_000);
+
+        // Only the ones left out are made again.
+        var next = new PosterComparisons(kept);
+        var found = 0;
+        for (var a = 0; a < prints.Length; a++)
+        {
+            for (var b = a + 1; b < prints.Length; b++)
+                found += next.TryGet((prints[a], prints[b]), out _) ? 1 : 0;
+        }
+
+        Assert.Equal(PosterComparisons.MostKept, found);
+    }
+
+    [Fact]
+    public async Task ManyCanStartFromTheSameComparisonsAtOnce()
+    {
+        var random = new Random(9);
+        var prints = new Dictionary<Guid, PosterFingerprint>();
+        var shows = Enumerable.Range(0, 8).Select(_ => Show(random, prints, 12, 6)).ToArray();
+        var expected = shows.Select(show => Describe(PosterPlanner.Plan(show, Options, new ComparedAfresh(prints, LookalikePolicy.AvoidSameArtwork)))).ToArray();
+
+        // One scan replaces the kept comparisons over and over while others read them, as the review page does.
+        // It leaves a different show out each time, so the readers have some to make as well.
+        IReadOnlyDictionary<(PosterFingerprint, PosterFingerprint), Likeness>? kept = null;
+        await Task.WhenAll(Enumerable.Range(0, 6).Select(worker => Task.Run(() =>
+        {
+            for (var pass = 0; pass < 40; pass++)
+            {
+                var comparisons = new PosterComparisons(Volatile.Read(ref kept));
+                var lookalikes = new FingerprintLookalikes(prints.GetValueOrDefault, LookalikePolicy.AvoidSameArtwork, comparisons);
+                for (var index = 0; index < shows.Length; index++)
+                {
+                    if (index != (worker + pass) % shows.Length)
+                        Assert.Equal(expected[index], Describe(PosterPlanner.Plan(shows[index], Options, lookalikes)));
+                }
+
+                if (worker == 0)
+                    Volatile.Write(ref kept, comparisons.Keep());
+            }
+        })));
+    }
+
+    private static string Describe(ShowPlan plan) => System.Text.Json.JsonSerializer.Serialize(plan);
+
+    private static PosterCandidate Poster(PosterKind kind, Random? random = null)
+    {
+        var id = Guid.NewGuid();
+        string?[] languages = ["en", "ja", null, "de"];
+        return new PosterCandidate(id, id, kind, random is null ? "en" : languages[random.Next(languages.Length)], 1000, 1500, random?.Next(10) ?? 5);
+    }
+
+    /// <summary>A show whose posters are drawn from a few artworks, so fewer artworks means more lookalikes.</summary>
+    private static ShowFacts Show(Random random, Dictionary<Guid, PosterFingerprint> prints, int entries, int artworks)
+    {
+        var showPosters = Posters(PosterKind.TmdbShow, 12);
+        var series = Enumerable.Range(1, entries)
+            .Select(id => new SeriesFacts(
+                id,
+                $"Series {id}",
+                new DateOnly(2000, 1, 1).AddDays(id * 90),
+                false,
+                [new SeasonLink($"season-{id}", id, 12, "show-1", Posters(PosterKind.TmdbSeason, random.Next(6)))],
+                [],
+                [new ShowLink("show-1", showPosters)],
+                Posters(PosterKind.AniDb, 1)))
+            .ToArray();
+        return new ShowFacts($"group:{random.Next()}", 1, "Group", 1, series, SplitSeasonPolicy.NextTmdbPoster, ShowPosterMode.JellyfinUpload);
+
+        PosterCandidate[] Posters(PosterKind kind, int count)
+        {
+            var posters = Enumerable.Range(0, count).Select(_ => Poster(kind, random)).ToArray();
+            foreach (var poster in posters)
+                prints[poster.UniquenessKey] = Print(random.Next(artworks), random);
+            return posters;
+        }
+    }
+
+    /// <summary>An artwork, and with <paramref name="variation"/> one upload of it: re-encoded, and sometimes with a title.</summary>
+    private static PosterFingerprint Print(int artwork, Random? variation = null)
+    {
+        var random = new Random(artwork);
+        double a = 2 + (random.NextDouble() * 6), b = 2 + (random.NextDouble() * 6), c = random.NextDouble() * 6, d = random.NextDouble() * 6;
+        var titled = variation?.Next(2) == 1;
+        var pixels = new byte[PosterFingerprint.Width * PosterFingerprint.Height];
+        for (var index = 0; index < pixels.Length; index++)
+        {
+            var (row, column) = Math.DivRem(index, PosterFingerprint.Width);
+            var value = 128 + (100 * Math.Sin((column / a) + c) * Math.Cos((row / b) + d)) + (variation?.Next(-2, 3) ?? 0);
+            pixels[index] = titled && row is > 0 and < 4 ? (byte)(index % 3 == 0 ? 255 : 10) : (byte)value;
+        }
+
+        return new PosterFingerprint(pixels);
+    }
+
+    /// <summary>Works out every answer from the fingerprints for one planning round only.</summary>
+    private sealed class ComparedAfresh(IReadOnlyDictionary<Guid, PosterFingerprint> known, LookalikePolicy policy) : ILookalikes
+    {
+        private readonly Dictionary<(Guid, Guid), Likeness> _answers = [];
+
+        public HashSet<Guid> Missing { get; } = [];
+
+        public Likeness Compare(PosterCandidate first, PosterCandidate second)
+        {
+            if (first.UniquenessKey == second.UniquenessKey)
+                return Likeness.SameImage;
+            if (policy is LookalikePolicy.Off)
+                return Likeness.Different;
+            if (!(IsKnown(first) & IsKnown(second)))
+                return Likeness.Different;
+
+            var pair = (first.UniquenessKey, second.UniquenessKey);
+            if (!_answers.TryGetValue(pair, out var likeness))
+                likeness = _answers[pair] = PosterFingerprint.Compare(known[first.UniquenessKey], known[second.UniquenessKey]);
+            return policy is LookalikePolicy.AvoidSameImageOnly && likeness is Likeness.SameArtwork ? Likeness.Different : likeness;
+        }
+
+        public bool IsKnown(PosterCandidate poster)
+        {
+            if (policy is LookalikePolicy.Off || known.ContainsKey(poster.UniquenessKey))
+                return true;
+            Missing.Add(poster.UniquenessKey);
+            return false;
+        }
     }
 }
 

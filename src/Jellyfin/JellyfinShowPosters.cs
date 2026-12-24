@@ -1,3 +1,5 @@
+using System.Net;
+using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Shoko.Abstractions.Config;
@@ -14,9 +16,8 @@ public sealed class JellyfinShowPosters(
     ConfigurationProvider<SeasonPostersConfiguration> configuration,
     ILogger<JellyfinShowPosters> logger)
 {
-    // Shokofin's provider ID names, which it sets on every show it creates.
-    internal const string ShokoGroupProviderId = "Shoko Group";
-    internal const string ShokoSeriesProviderId = "Shoko Series";
+    /// <summary>Up to this many shows, asking for each one's seasons is quicker than listing every specials season.</summary>
+    internal const int FewShows = 5;
 
     /// <summary>The upload record key of a show's specials season poster.</summary>
     internal static string SpecialsKey(string showKey) => $"{showKey}#specials";
@@ -44,24 +45,27 @@ public sealed class JellyfinShowPosters(
 
         using var scope = scopes.CreateScope();
         var client = scope.ServiceProvider.GetRequiredService<JellyfinClient>();
-        IReadOnlyList<JellyfinShow> shows;
+        JellyfinShowIndex shows;
         try
         {
-            shows = await client.ListShowsAsync(url, key, cancellationToken).ConfigureAwait(false);
+            shows = new JellyfinShowIndex(await client.ListShowsAsync(url, key, cancellationToken).ConfigureAwait(false));
         }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
+        catch (Exception exception) when (IsFailure(exception, cancellationToken))
         {
             logger.LogWarning(exception, "Season Posters could not list shows from Jellyfin.");
             return (0, wanted.Length);
         }
 
+        var allSpecials = wanted.Count(plan => plan.SpecialsPosterImageId is not null) > FewShows
+            ? await ListSpecialsAsync(client, url, key, cancellationToken).ConfigureAwait(false)
+            : null;
         var uploaded = 0;
         var failed = 0;
         foreach (var plan in wanted)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var movieSeriesIds = plan.Series.Where(item => item.IsMovieType).Select(item => item.SeriesId).ToHashSet();
-            var show = FindShow(shows, plan, movieSeriesIds);
+            var show = shows.Find(plan, movieSeriesIds);
             if (show is null)
             {
                 logger.LogDebug("Season Posters found no single Jellyfin show for {ShowKey}.", plan.Key);
@@ -73,7 +77,9 @@ public sealed class JellyfinShowPosters(
 
             if (plan.SpecialsPosterImageId is { } specialsPoster)
             {
-                var specials = await FindSpecialsAsync(client, url, key, show, cancellationToken).ConfigureAwait(false);
+                var specials = allSpecials is null
+                    ? await FindSpecialsAsync(client, url, key, show, cancellationToken).ConfigureAwait(false)
+                    : allSpecials.GetValueOrDefault(show.Id);
                 if (specials is null)
                     logger.LogDebug("Season Posters found no specials season in Jellyfin for {ShowKey}.", plan.Key);
                 else
@@ -99,7 +105,21 @@ public sealed class JellyfinShowPosters(
         if (previous is not null && previous.ImageId == imageId && previous.ItemId == item.Id && previous.Tag == item.PrimaryTag)
             return null;
 
-        return await UploadAsync(client, url, key, uploadKey, item.Id, imageId, cancellationToken).ConfigureAwait(false);
+        return await UploadAsync(client, url, key, uploadKey, item.Id, imageId, cancellationToken).ConfigureAwait(false) is UploadResult.Uploaded;
+    }
+
+    /// <summary>Every show's specials season, by show ID, or none when Jellyfin fails, so show posters are still uploaded.</summary>
+    private async Task<IReadOnlyDictionary<string, JellyfinShow>> ListSpecialsAsync(JellyfinClient client, string url, string key, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await client.ListSpecialsAsync(url, key, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (IsFailure(exception, cancellationToken))
+        {
+            logger.LogWarning(exception, "Season Posters could not list the specials seasons in Jellyfin.");
+            return new Dictionary<string, JellyfinShow>();
+        }
     }
 
     private async Task<JellyfinShow?> FindSpecialsAsync(JellyfinClient client, string url, string key, JellyfinShow show, CancellationToken cancellationToken)
@@ -109,7 +129,7 @@ public sealed class JellyfinShowPosters(
             var seasons = await client.ListSeasonsAsync(url, key, show.Id, cancellationToken).ConfigureAwait(false);
             return seasons.FirstOrDefault(season => season.IndexNumber == 0);
         }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
+        catch (Exception exception) when (IsFailure(exception, cancellationToken))
         {
             logger.LogWarning(exception, "Season Posters could not list the seasons of Jellyfin show {ItemId}.", show.Id);
             return null;
@@ -130,75 +150,112 @@ public sealed class JellyfinShowPosters(
         var client = scope.ServiceProvider.GetRequiredService<JellyfinClient>();
         var uploaded = 0;
         var failed = 0;
-        foreach (var (showKey, upload) in uploads)
+        for (var start = 0; start < uploads.Length; start += JellyfinClient.IdsPerRequest)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var batch = uploads[start..Math.Min(start + JellyfinClient.IdsPerRequest, uploads.Length)];
+            IReadOnlyDictionary<string, JellyfinShow> items;
             try
             {
-                var show = await client.GetShowAsync(url, key, upload.ItemId, cancellationToken).ConfigureAwait(false);
-                if (show is null)
+                var ids = batch.Select(pair => pair.Value.ItemId).Distinct().ToArray();
+                items = await client.GetItemsByIdAsync(url, key, ids, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (IsFailure(exception, cancellationToken))
+            {
+                if (StopsEverything(exception))
                 {
-                    Forget(showKey);
-                    continue;
+                    logger.LogWarning(exception, "Season Posters stopped checking Jellyfin, with {Count} posters left for the next check.", uploads.Length - start);
+                    return (uploaded, failed + uploads.Length - start);
                 }
 
-                if (show.PrimaryTag == upload.Tag)
-                    continue;
-            }
-            catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
-            {
-                logger.LogWarning(exception, "Season Posters could not check Jellyfin item {ItemId}.", upload.ItemId);
-                failed++;
+                logger.LogWarning(exception, "Season Posters could not check {Count} posters in Jellyfin.", batch.Length);
+                failed += batch.Length;
                 continue;
             }
 
-            if (await UploadAsync(client, url, key, showKey, upload.ItemId, upload.ImageId, cancellationToken).ConfigureAwait(false))
-                uploaded++;
-            else
+            for (var index = 0; index < batch.Length; index++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var (showKey, upload) = batch[index];
+                if (!items.TryGetValue(upload.ItemId, out var item))
+                {
+                    // An apply may have recorded another item since this check began.
+                    store.Update(state => (true, IsCurrent(state, showKey, upload) && state.Uploads.Remove(showKey)));
+                    continue;
+                }
+
+                if (item.PrimaryTag == upload.Tag || !store.Read(state => IsCurrent(state, showKey, upload)))
+                    continue;
+
+                var result = await UploadAsync(client, url, key, showKey, upload.ItemId, upload.ImageId, cancellationToken).ConfigureAwait(false);
+                if (result is UploadResult.Uploaded)
+                {
+                    uploaded++;
+                    continue;
+                }
+
                 failed++;
+
+                // An image that is too large can also end without an answer, so only a small request tells whether
+                // Jellyfin is gone.
+                if (result is UploadResult.NoAnswer && !await AnswersAsync(client, url, key, upload.ItemId, cancellationToken).ConfigureAwait(false))
+                {
+                    var left = uploads.Length - start - index - 1;
+                    logger.LogWarning("Season Posters lost Jellyfin while restoring posters, with {Count} left for the next check.", left);
+                    return (uploaded, failed + left);
+                }
+            }
         }
 
         return (uploaded, failed);
     }
 
-    /// <summary>
-    /// Shows carry their group's ID, and with Shokofin's separate-movies setting a movie's own show carries it as
-    /// well. Those movie shows are left out so the group's real show is the one that matches.
-    /// </summary>
-    internal static JellyfinShow? FindShow(IReadOnlyList<JellyfinShow> shows, ShowPlan plan, IReadOnlySet<int> movieSeriesIds)
+    private static bool IsCurrent(PluginState state, string showKey, JellyfinUpload upload)
+        => state.Uploads.TryGetValue(showKey, out var current)
+            && current.ItemId == upload.ItemId && current.ImageId == upload.ImageId && current.Tag == upload.Tag;
+
+    private static async Task<bool> AnswersAsync(JellyfinClient client, string url, string key, string itemId, CancellationToken cancellationToken)
     {
-        if (plan.GroupId is not { } groupId)
+        try
         {
-            var seriesId = plan.MainSeriesId.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            var standalone = shows.Where(show => show.ProviderIds.GetValueOrDefault(ShokoSeriesProviderId) == seriesId).ToArray();
-            return standalone.Length == 1 ? standalone[0] : null;
+            await client.GetShowAsync(url, key, itemId, cancellationToken).ConfigureAwait(false);
+            return true;
         }
-
-        var id = groupId.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        var matches = shows.Where(show => show.ProviderIds.GetValueOrDefault(ShokoGroupProviderId) == id).ToArray();
-        if (matches.Length <= 1)
-            return matches.FirstOrDefault();
-
-        var notMovies = matches
-            .Where(show => !(int.TryParse(show.ProviderIds.GetValueOrDefault(ShokoSeriesProviderId), out var seriesId) && movieSeriesIds.Contains(seriesId)))
-            .ToArray();
-        return notMovies.Length == 1 ? notMovies[0] : null;
+        catch (Exception exception) when (IsFailure(exception, cancellationToken))
+        {
+            return !StopsEverything(exception);
+        }
     }
 
-    private async Task<bool> UploadAsync(JellyfinClient client, string url, string key, string showKey, string itemId, Guid imageId, CancellationToken cancellationToken)
+    /// <summary>Whether Jellyfin failed, rather than this plugin or a cancelled run.</summary>
+    private static bool IsFailure(Exception exception, CancellationToken cancellationToken)
+        => exception is HttpRequestException or TaskCanceledException or JsonException && !cancellationToken.IsCancellationRequested;
+
+    /// <summary>
+    /// Whether every other request would fail as well: Jellyfin gave no answer, is starting up, sits behind a proxy
+    /// that cannot reach it, or refuses the API key.
+    /// </summary>
+    private static bool StopsEverything(Exception exception)
+        => exception is TaskCanceledException or HttpRequestException
+        {
+            StatusCode: null or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
+                or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout,
+        };
+
+    private async Task<UploadResult> UploadAsync(JellyfinClient client, string url, string key, string showKey, string itemId, Guid imageId, CancellationToken cancellationToken)
     {
         try
         {
             var image = images.GetImageByID(imageId);
             if (image is null)
-                return false;
+                return UploadResult.Failed;
 
             if (!image.IsAvailable && !await images.DownloadImage(image).ConfigureAwait(false))
-                return false;
+                return UploadResult.Failed;
 
             var stream = image.GetStream();
             if (stream is null)
-                return false;
+                return UploadResult.Failed;
 
             byte[] bytes;
             await using (stream.ConfigureAwait(false))
@@ -211,12 +268,12 @@ public sealed class JellyfinShowPosters(
             await client.UploadPrimaryImageAsync(url, key, itemId, bytes, image.ContentType, cancellationToken).ConfigureAwait(false);
             var after = await client.GetShowAsync(url, key, itemId, cancellationToken).ConfigureAwait(false);
             store.Record(state => state.Uploads[showKey] = new JellyfinUpload { ItemId = itemId, ImageId = imageId, Tag = after?.PrimaryTag ?? string.Empty });
-            return true;
+            return UploadResult.Uploaded;
         }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
+        catch (Exception exception) when (IsFailure(exception, cancellationToken))
         {
             logger.LogWarning(exception, "Season Posters could not upload a show poster to Jellyfin item {ItemId}.", itemId);
-            return false;
+            return StopsEverything(exception) ? UploadResult.NoAnswer : UploadResult.Failed;
         }
     }
 
@@ -229,5 +286,14 @@ public sealed class JellyfinShowPosters(
         url = settings.JellyfinUrl?.Trim() ?? string.Empty;
         key = settings.JellyfinApiKey?.Trim() ?? string.Empty;
         return url.Length > 0 && key.Length > 0;
+    }
+
+    private enum UploadResult
+    {
+        Uploaded,
+        Failed,
+
+        /// <summary>It failed in a way that may mean Jellyfin is gone.</summary>
+        NoAnswer,
     }
 }

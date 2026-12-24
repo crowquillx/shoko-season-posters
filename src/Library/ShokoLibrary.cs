@@ -154,10 +154,10 @@ public sealed class ShokoLibrary(
 
     private IReadOnlyList<PosterCandidate> Posters(IWithImages entity, PosterKind kind)
         => entity.GetImages(new() { ImageType = ImageEntityType.Primary, IsEnabled = true, LinkedEntityImages = false })
-            .Select(image => ToCandidate(image, kind))
+            .Select(image => ToCandidate(images, image, kind))
             .ToArray();
 
-    private PosterCandidate ToCandidate(IImage image, PosterKind kind)
+    internal static PosterCandidate ToCandidate(IImageManager images, IImage image, PosterKind kind)
         => new(
             image.ID,
             image.PrimaryID == Guid.Empty ? image.ID : image.PrimaryID,
@@ -168,10 +168,11 @@ public sealed class ShokoLibrary(
             image.Rating,
             image.RatingVotes,
             image.IsAvailable,
-            image.IsAvailable ? null : RemotePreview(image));
+            image.IsAvailable ? null : RemoteImages.Url(images, image, ThumbnailSize),
+            image.IsAvailable ? RemoteImages.SmallUrl(images, image, ThumbnailSize) : null);
 
-    /// <summary>Lets the review page show a poster Shoko has not downloaded, at a size suited to a thumbnail where the source offers one.</summary>
-    private string? RemotePreview(IImage image) => RemoteImages.Url(images, image, "w342");
+    /// <summary>The size the review page's thumbnails are asked for in, where the source offers sizes.</summary>
+    private const string ThumbnailSize = "w342";
 
     /// <summary>
     /// A series' air date as a full date. Shoko may only know the year, or the year and month, which count from their

@@ -111,6 +111,11 @@ public enum DecisionReason
     SetOutsidePlugin,
 }
 
+/// <summary>
+/// A poster to choose from. RemotePreviewUrl shows one Shoko has not downloaded, and is null for one on disk.
+/// ThumbnailUrl is a small version of one on disk at its source, since Shoko only serves the original, and is null
+/// when the source has none.
+/// </summary>
 public sealed record PosterCandidate(
     Guid ImageId,
     Guid UniquenessKey,
@@ -121,7 +126,8 @@ public sealed record PosterCandidate(
     double? Rating = null,
     int? Votes = null,
     bool IsAvailable = true,
-    string? RemotePreviewUrl = null);
+    string? RemotePreviewUrl = null,
+    string? ThumbnailUrl = null);
 
 /// <summary>A TMDB season and how many of the entry's episodes link to it.</summary>
 public sealed record SeasonLink(string Key, int Number, int EpisodeCount, string? ShowKey, IReadOnlyList<PosterCandidate> Posters);

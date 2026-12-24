@@ -35,6 +35,12 @@ public sealed class PosterService(
     private readonly SemaphoreSlim _gate = new(1, 1);
     private volatile LibraryPlan? _latest;
 
+    /// <summary>
+    /// The comparisons the last scan used, so the next one only makes new ones. A finished scan replaces them whole,
+    /// so the review page's checks can read them during a scan.
+    /// </summary>
+    private volatile IReadOnlyDictionary<(PosterFingerprint, PosterFingerprint), Likeness>? _comparisons;
+
     public LibraryPlan? Latest => _latest;
 
     public async Task<LibraryPlan> ScanAsync(CancellationToken cancellationToken, IProgress<decimal>? progress = null)
@@ -254,7 +260,7 @@ public sealed class PosterService(
         await fingerprints.AddAsync(wanted, cancellationToken).ConfigureAwait(false);
 
         // Report every lookalike whatever the setting says, since this only informs a choice.
-        var lookalikes = new FingerprintLookalikes(fingerprints.Find, LookalikePolicy.AvoidSameArtwork);
+        var lookalikes = new FingerprintLookalikes(fingerprints.Find, LookalikePolicy.AvoidSameArtwork, new PosterComparisons(_comparisons));
         return requested.ToDictionary(
             poster => poster.ImageId,
             poster => (IReadOnlyList<Resemblance>)inUse
@@ -277,10 +283,11 @@ public sealed class PosterService(
             settings.MinimumSeasonSharePercent,
             PosterRanking.ParseLanguages(settings.ShowPosterLanguages));
         var shows = store.Read(library.ReadShows);
+        var comparisons = new PosterComparisons(_comparisons);
         var roundStart = 0m;
         for (var round = 1; ; round++)
         {
-            var lookalikes = new FingerprintLookalikes(fingerprints.Find, settings.Lookalikes);
+            var lookalikes = new FingerprintLookalikes(fingerprints.Find, settings.Lookalikes, comparisons);
             var plans = new Dictionary<string, ShowPlan>(StringComparer.Ordinal);
             foreach (var show in shows.Where(show => !show.IsSiloOnly))
                 plans[show.Key] = PosterPlanner.Plan(show, options, lookalikes);
@@ -297,6 +304,7 @@ public sealed class PosterService(
                 || await fingerprints.AddAsync(lookalikes.Missing, cancellationToken, progress?.Part(roundStart, roundEnd)).ConfigureAwait(false) == 0)
             {
                 _latest = plan;
+                _comparisons = comparisons.Keep();
                 progress?.Report(100);
                 return plan;
             }

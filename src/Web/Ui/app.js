@@ -30,6 +30,7 @@
 
   const el = {
     summary: document.getElementById('summary'),
+    retry: document.getElementById('retry'),
     shows: document.getElementById('shows'),
     flagged: document.getElementById('flagged-only'),
     search: document.getElementById('search'),
@@ -59,11 +60,12 @@
       method: options.method ?? 'GET',
       headers,
       body: options.json !== undefined ? JSON.stringify(options.json) : options.body,
+      signal: options.signal,
     });
     if (response.status === 401 || response.status === 403) {
       throw new Error('Open this page from Shoko while signed in as an administrator.');
     }
-    if (!response.ok) throw new Error((await response.text()) || `Request failed (${response.status}).`);
+    if (!response.ok) throw Object.assign(new Error((await response.text()) || `Request failed (${response.status}).`), { status: response.status });
     return response.status === 204 ? null : response.json();
   }
 
@@ -78,12 +80,123 @@
     return large ? remoteUrl.replace('/w342/', '/w780/') : remoteUrl;
   }
 
-  function image(imageId, className, remoteUrl) {
-    return make('img', { src: imageUrl(imageId, remoteUrl), alt: '', loading: 'lazy', className: className ?? '' });
-  }
+  /**
+   * Small versions of posters on disk, from their source, since Shoko only serves the original. Shoko's copy replaces
+   * one that fails to load, and all of them while the source does not answer. The browser says nothing about a source
+   * that hangs, so when thumbnails in view stay empty, one small request finds out whether it still answers.
+   */
+  const thumbnails = (() => {
+    // Longer on a slow connection, going by how long this page took to answer, since everything arrives late there.
+    const page = performance.getEntriesByType('navigation')[0];
+    const patience = Math.min(Math.max(4000, 10 * (page ? page.responseStart - page.requestStart : 0)), 15000);
+    const retryAfter = 60000;
+    const maxFailures = 5;
+    const failed = new Set();
+    let failures = 0;
+    let down = false;
+    let heardAt = -Infinity;
+    let askedAt = -Infinity;
+    let asking = false;
+    let timer = null;
 
-  function findPoster(posters, imageId) {
-    return posters.find((poster) => poster.imageId === imageId);
+    const inView = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) check();
+    });
+
+    function useShoko(node) {
+      inView.unobserve(node);
+      node.src = imageUrl(node.dataset.waitingFor);
+      delete node.dataset.waitingFor;
+    }
+
+    function giveUp() {
+      down = true;
+      document.querySelectorAll('img[data-waiting-for]').forEach(useShoko);
+    }
+
+    // A source that answers but keeps failing, such as with 404, stays given up on.
+    function heard() {
+      down = failures >= maxFailures;
+      heardAt = performance.now();
+    }
+
+    /**
+     * Asks the source for the headers of a thumbnail. Any answer will do, and a late one still counts. Without
+     * credentials the request gets a connection of its own, so it does not wait behind the thumbnails.
+     */
+    async function ask(url) {
+      if (asking) return;
+      asking = true;
+      askedAt = performance.now();
+      const tooLong = setTimeout(giveUp, patience);
+      try {
+        await fetch(url, { method: 'HEAD', mode: 'no-cors', credentials: 'omit', cache: 'no-store', signal: AbortSignal.timeout(retryAfter) });
+        heard();
+      } catch {
+        giveUp();
+      } finally {
+        clearTimeout(tooLong);
+        asking = false;
+      }
+      check();
+    }
+
+    function check() {
+      if (timer !== null || asking || down) return;
+      const node = [...document.querySelectorAll('img[data-waiting-for]')].find((candidate) => {
+        const box = candidate.getBoundingClientRect();
+        return box.width > 0 && box.bottom > 0 && box.top < innerHeight;
+      });
+      if (!node) return;
+      const wait = heardAt + patience - performance.now();
+      if (wait <= 0) {
+        ask(node.src);
+        return;
+      }
+      timer = setTimeout(() => {
+        timer = null;
+        check();
+      }, wait);
+    }
+
+    return {
+      /** Points an image at the small version, or at Shoko's copy when the small one is not to be had. */
+      show(node, imageId, url) {
+        if (down && performance.now() - askedAt > retryAfter) {
+          failures = Math.min(failures, maxFailures - 1);
+          ask(url);
+        }
+        if (down || failed.has(url)) {
+          node.src = imageUrl(imageId);
+          return;
+        }
+        node.dataset.waitingFor = imageId;
+        node.addEventListener('load', () => {
+          if (!node.dataset.waitingFor) return;
+          delete node.dataset.waitingFor;
+          inView.unobserve(node);
+          failures = 0;
+          heard();
+        });
+        node.addEventListener('error', () => {
+          if (!node.dataset.waitingFor) return;
+          failed.add(url);
+          useShoko(node);
+          failures += 1;
+          if (failures >= maxFailures) giveUp();
+          else ask(url);
+        });
+        node.src = url;
+        inView.observe(node);
+      },
+    };
+  })();
+
+  function image(imageId, className, poster) {
+    const node = make('img', { alt: '', loading: 'lazy', className: className ?? '' });
+    if (poster?.thumbnailUrl) thumbnails.show(node, imageId, poster.thumbnailUrl);
+    else node.src = imageUrl(imageId, poster?.remotePreviewUrl);
+    return node;
   }
 
   function isTextless(poster) {
@@ -129,15 +242,31 @@
     return true;
   }
 
-  async function reload() {
-    plan = await call('/plan');
+  /** Shows the latest plan, or the one a new scan makes. After a failure, Retry loads the plan without a new scan. */
+  async function reload(scan = false) {
+    try {
+      plan = await (scan ? call('/scan', { method: 'POST' }) : call('/plan'));
+    } catch (error) {
+      el.retry.hidden = false;
+      throw error;
+    }
+    el.retry.hidden = true;
     render();
+  }
+
+  /** Reloads after a change that is already kept, so a failure here must not read as if the change failed. */
+  async function reloadAfter(done, scan = false) {
+    try {
+      await reload(scan);
+    } catch (error) {
+      throw new Error(`${done} The list below could not be refreshed and may be out of date: ${error.message}`);
+    }
   }
 
   function act(work, message) {
     return run(async () => {
       await work();
-      await reload();
+      await reloadAfter('Saved.');
     }, message);
   }
 
@@ -156,7 +285,7 @@
   function apply(showKeys, message) {
     return run(async () => {
       const result = await call('/apply', { method: 'POST', json: showKeys ? { showKeys } : {} });
-      await reload();
+      await reloadAfter(describeApply(result));
       el.summary.textContent = `${describeApply(result)} ${el.summary.textContent}`;
       el.summary.classList.toggle('error', result.failed > 0 || result.jellyfinFailed > 0);
     }, message);
@@ -286,23 +415,53 @@
   })();
 
   /**
-   * A poster chooser with filters and a preview. Builds its posters only when opened, since a library has
+   * A poster chooser with filters and a preview. Fetches its posters only when opened, since a library has
    * thousands, and asks the server which posters in the show each one looks like.
    */
-  function chooser({ label, posters, selectedId, showKey, seriesId, specials = false, title, choose }) {
+  function chooser({ label, count, plannedId, showKey, seriesId, specials = false, title, choose }) {
     const panel = make('div', { className: 'chooser', hidden: true });
-    const toggle = make('button', { type: 'button', textContent: `${label} (${posters.length})`, ariaExpanded: 'false' });
+    const toggle = make('button', { type: 'button', textContent: `${label} (${count})`, ariaExpanded: 'false' });
     let built = false;
+    let loading = null;
     toggle.addEventListener('click', () => {
       panel.hidden = !panel.hidden;
       toggle.ariaExpanded = String(!panel.hidden);
-      if (!panel.hidden && !built) {
-        built = true;
-        build();
-      }
+      // Closing gives up on a slow request, and opening again starts a new one.
+      loading?.abort();
+      if (!panel.hidden && !built) load();
     });
 
-    function build() {
+    function notice(text, buttonText, onClick) {
+      const button = make('button', { type: 'button', textContent: buttonText });
+      button.addEventListener('click', onClick);
+      return make('div', { className: 'chooser-notice', role: 'status' }, make('p', { className: 'error', textContent: text }), button);
+    }
+
+    const refreshNotice = (text) => notice(text, 'Refresh the list', () => run(() => reload(), 'Loading…'));
+
+    async function load() {
+      const request = new AbortController();
+      loading = request;
+      panel.replaceChildren(make('p', { className: 'chooser-status', role: 'status', textContent: 'Loading posters…' }));
+      const query = seriesId === null ? `specials=${specials}` : `seriesId=${seriesId}`;
+      try {
+        const found = await call(`/shows/${encodeURIComponent(showKey)}/alternatives?${query}`, { signal: request.signal });
+        // The list may have been drawn again meanwhile, which replaces this chooser.
+        if (request.signal.aborted || !panel.isConnected) return;
+        built = true;
+        toggle.textContent = `${label} (${found.posters.length})`;
+        panel.replaceChildren();
+        if (found.imageId !== plannedId) {
+          panel.append(refreshNotice('The plan has changed since this list was loaded.'));
+        }
+        build(found.posters, found.imageId);
+      } catch (error) {
+        if (request.signal.aborted) return;
+        panel.replaceChildren(error.status === 404 ? refreshNotice(error.message) : notice(`Could not load the posters: ${error.message}`, 'Retry', load));
+      }
+    }
+
+    function build(posters, selectedId) {
       const filters = { language: '', kind: '' };
       let lookalikes = null;
       const status = make('p', { className: 'chooser-status', textContent: 'Checking which posters look like ones already in this show…' });
@@ -341,7 +500,7 @@
               className: `choice${poster.imageId === selectedId ? ' selected' : ''}${similar.some((item) => item.likeness === 'SameImage') ? ' same' : similar.length ? ' similar' : ''}`,
               title: [describe(poster), ...similar.map(lookalikeText)].join('\n'),
             },
-            image(poster.imageId, '', poster.remotePreviewUrl),
+            image(poster.imageId, '', poster),
             make('span', { textContent: describe(poster) }),
             poster.imageId === selectedId ? make('span', { className: 'tag', textContent: 'In use' }) : null,
             similar.length ? make('span', { className: 'tag warn', textContent: similar.map(lookalikeText).join('; ') }) : null,
@@ -375,9 +534,9 @@
     return { toggle, panel };
   }
 
-  function previewCard(imageId, remoteUrl, label, note, { big = false, lookalike = false, posters = null } = {}) {
+  function previewCard(imageId, poster, label, note, { big = false, lookalike = false } = {}) {
     const picture = imageId
-      ? image(imageId, 'preview-image', remoteUrl)
+      ? image(imageId, 'preview-image', poster)
       : make('div', { className: 'preview-image empty', textContent: 'No poster' });
     const card = make(
       imageId ? 'button' : 'div',
@@ -388,8 +547,7 @@
     if (imageId) {
       card.type = 'button';
       card.addEventListener('click', () => {
-        const known = posters && findPoster(posters, imageId);
-        viewer.open([known ?? { imageId, kind: 'Other', remotePreviewUrl: remoteUrl, isAvailable: !remoteUrl }], 0, { title: label });
+        viewer.open([poster ?? { imageId, kind: 'Other', isAvailable: true }], 0, { title: label });
       });
     }
     return card;
@@ -397,33 +555,31 @@
 
   /** What a client will show: the show poster beside each season's. */
   function renderPreview(show) {
-    const showRemote = findPoster(show.showPosterAlternatives, show.showPosterImageId)?.remotePreviewUrl;
     const main = show.series.find((series) => series.seriesId === show.mainSeriesId) ?? show.series[0];
     const specialsId = show.specialsPosterImageId ?? main?.imageId;
     const specialsCard = show.hasSpecials
       ? previewCard(
         specialsId,
-        findPoster(show.specialsPosterAlternatives, specialsId)?.remotePreviewUrl ?? findPoster(main?.alternatives ?? [], specialsId)?.remotePreviewUrl,
+        show.specialsPoster,
         'Specials',
         show.specialsPosterImageId ? show.specialsPosterSource : 'Shows the main season\'s poster',
-        { lookalike: show.specialsPosterLooksLike.length > 0 || !show.specialsPosterImageId, posters: show.specialsPosterAlternatives },
+        { lookalike: show.specialsPosterLooksLike.length > 0 || !show.specialsPosterImageId },
       )
       : null;
     return make(
       'div',
       { className: 'preview' },
-      previewCard(show.showPosterImageId, showRemote, 'Show', show.showPosterSource, {
+      previewCard(show.showPosterImageId, show.showPoster, 'Show', show.showPosterSource, {
         big: true,
         lookalike: show.showPosterLooksLike.length > 0,
-        posters: show.showPosterAlternatives,
       }),
       specialsCard,
       make('div', { className: 'preview-seasons' }, ...show.series.map((series) => previewCard(
         series.imageId,
-        findPoster(series.alternatives, series.imageId)?.remotePreviewUrl,
+        series.poster,
         series.title,
         series.match,
-        { lookalike: series.looksLike.length > 0, posters: series.alternatives },
+        { lookalike: series.looksLike.length > 0 },
       ))),
     );
   }
@@ -440,11 +596,11 @@
     badges.append(...lookalikeBadges(show.showPosterLooksLike));
 
     const actions = make('div', { className: 'series-actions' });
-    const picker = show.showPosterAlternatives.length > 0
+    const picker = show.showPosterAlternativeCount > 0
       ? chooser({
         label: 'Choose the show poster',
-        posters: show.showPosterAlternatives,
-        selectedId: show.showPosterImageId,
+        count: show.showPosterAlternativeCount,
+        plannedId: show.showPosterImageId,
         showKey: show.key,
         seriesId: null,
         title: `Show poster for ${show.title}`,
@@ -483,11 +639,11 @@
 
     const path = `/shows/${encodeURIComponent(show.key)}/specials-poster`;
     const actions = make('div', { className: 'series-actions' });
-    const picker = show.specialsPosterAlternatives.length > 0
+    const picker = show.specialsPosterAlternativeCount > 0
       ? chooser({
         label: 'Choose the specials poster',
-        posters: show.specialsPosterAlternatives,
-        selectedId: show.specialsPosterImageId,
+        count: show.specialsPosterAlternativeCount,
+        plannedId: show.specialsPosterImageId,
         showKey: show.key,
         seriesId: null,
         specials: true,
@@ -520,7 +676,7 @@
 
   function renderSeries(show, series) {
     const poster = series.imageId
-      ? image(series.imageId, 'current', findPoster(series.alternatives, series.imageId)?.remotePreviewUrl)
+      ? image(series.imageId, 'current', series.poster)
       : make('div', { className: 'current empty', textContent: 'No poster' });
 
     const badges = make('div', { className: 'badges' });
@@ -534,8 +690,8 @@
     const actions = make('div', { className: 'series-actions' });
     const picker = chooser({
       label: 'Choose another poster',
-      posters: series.alternatives,
-      selectedId: series.imageId,
+      count: series.alternativeCount,
+      plannedId: series.imageId,
       showKey: show.key,
       seriesId: series.seriesId,
       title: series.title,
@@ -654,17 +810,35 @@
     const flagged = plan.shows.filter((show) => show.showPosterNeedsReview).length + allSeries.filter((series) => series.needsReview).length;
     const pending = allSeries.filter((series) => series.action === 'SetPreferred').length + plan.shows.filter((show) => show.showPosterPending).length + plan.shows.filter((show) => show.specialsPosterPending).length;
     updateReasonFilter(allSeries);
-    el.summary.textContent = `${plan.shows.length} shows, ${flagged} need review, ${pending} changes pending. Showing ${Math.min(shows.length, visibleCount)} of ${shows.length}.`;
-    el.summary.classList.remove('error');
+    const showCount = () => {
+      el.summary.textContent = `${plan.shows.length} shows, ${flagged} need review, ${pending} changes pending. Showing ${Math.min(shows.length, visibleCount)} of ${shows.length}.`;
+      el.summary.classList.remove('error');
+    };
+    showCount();
     el.shows.replaceChildren(...shows.slice(0, visibleCount).map(renderShow));
-    if (shows.length > visibleCount) {
-      const more = make('button', { type: 'button', className: 'more', textContent: `Show ${Math.min(pageSize, shows.length - visibleCount)} more` });
-      more.addEventListener('click', () => {
-        visibleCount += pageSize;
-        render();
-      });
-      el.shows.append(more);
-    }
+    if (shows.length <= visibleCount) return;
+
+    const more = make('button', { type: 'button', className: 'more' });
+    const labelMore = () => { more.textContent = `Show ${Math.min(pageSize, shows.length - visibleCount)} more`; };
+    labelMore();
+    // Adds only the new shows, so the ones already listed keep their open choosers. Any other change goes through
+    // render(), which replaces this button along with the shows it was made for.
+    more.addEventListener('click', () => {
+      const added = shows.slice(visibleCount, visibleCount + pageSize).map(renderShow);
+      const hadFocus = document.activeElement === more;
+      visibleCount += pageSize;
+      more.before(...added);
+      if (shows.length > visibleCount) labelMore();
+      else more.remove();
+      showCount();
+      if (hadFocus) {
+        // Continue from the first new show. Its heading, not its first button, so a second Enter does nothing.
+        const heading = added[0].querySelector('h2');
+        heading.tabIndex = -1;
+        heading.focus({ preventScroll: true });
+      }
+    });
+    el.shows.append(more);
   }
 
   const settingFields = [
@@ -734,10 +908,9 @@
       body.clearJellyfinApiKey = clearKey.checked;
       await call('/settings', { method: 'PUT', json: body });
       el.summary.textContent = 'Saved. Scanning with the new settings… the first scan with lookalike checks can take a few minutes.';
-      plan = await call('/scan', { method: 'POST' });
+      await reloadAfter('Settings saved.', true);
       el.settings.hidden = true;
       el.settingsToggle.ariaExpanded = 'false';
-      render();
       el.summary.textContent = `Settings saved. ${el.summary.textContent}`;
     }, 'Saving settings…'));
     close.addEventListener('click', () => {
@@ -774,10 +947,8 @@
   el.flagged.addEventListener('change', filterChanged);
   el.reason.addEventListener('change', filterChanged);
   el.search.addEventListener('input', filterChanged);
-  el.scan.addEventListener('click', () => run(async () => {
-    plan = await call('/scan', { method: 'POST' });
-    render();
-  }, 'Scanning… the first scan checks posters for lookalikes, which can take a few minutes.'));
+  el.retry.addEventListener('click', () => run(() => reload(), 'Loading…'));
+  el.scan.addEventListener('click', () => run(() => reload(true), 'Scanning… the first scan checks posters for lookalikes, which can take a few minutes.'));
   el.logos.addEventListener('click', () => run(async () => {
     const result = await call('/logos/apply', { method: 'POST' });
     el.summary.textContent = `Logos: ${result.changed} set, ${result.kept} kept, ${result.failed} failed.`;
@@ -793,5 +964,5 @@
     () => apply(null, 'Applying every pending change… this can take several minutes.'),
   );
 
-  run(reload, 'Loading… the first load checks posters for lookalikes, which can take a few minutes.');
+  run(() => reload(), 'Loading… the first load checks posters for lookalikes, which can take a few minutes.');
 })();
