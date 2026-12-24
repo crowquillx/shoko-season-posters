@@ -230,7 +230,9 @@ public sealed class StateStoreTests : IDisposable
         var before = first ? null : File.ReadAllBytes(RecentPath);
         File.Delete(RecentPath);
         Directory.CreateDirectory(RecentPath);
+        Directory.CreateDirectory(StatePath + ".tmp");
         Assert.ThrowsAny<Exception>(() => store.Record(state => state.Assigned[5] = Image(5)));
+        Directory.Delete(StatePath + ".tmp");
         Directory.Delete(RecentPath);
         if (before is not null)
             File.WriteAllBytes(RecentPath, before);
@@ -238,6 +240,58 @@ public sealed class StateStoreTests : IDisposable
         store.Record(state => state.Assigned[6] = Image(6));
 
         Assert.Equal(first ? [5, 6] : [4, 5, 6], new StateStore(StatePath).Read(state => state.Assigned.Keys.Order().ToArray()));
+    }
+
+    [Fact]
+    public void RecordingSavesEverythingWhenTheRecentEntriesCannotBeWritten()
+    {
+        var store = Saved();
+        Directory.CreateDirectory(RecentPath);
+
+        store.Record(state => state.Assigned[5] = Image(5));
+
+        Directory.Delete(RecentPath);
+        Assert.Equal(Image(5), new StateStore(StatePath).Read(state => state.Assigned[5]));
+    }
+
+    [Fact]
+    public void AFlushSavesAnEntryThatCouldNotBeWritten()
+    {
+        var store = Saved();
+        Directory.CreateDirectory(RecentPath);
+        Directory.CreateDirectory(StatePath + ".tmp");
+        Assert.ThrowsAny<Exception>(() => store.Record(state => state.Assigned[5] = Image(5)));
+        Directory.Delete(StatePath + ".tmp");
+        Directory.Delete(RecentPath);
+
+        store.Flush();
+
+        Assert.Equal(Image(5), new StateStore(StatePath).Read(state => state.Assigned[5]));
+    }
+
+    [Fact]
+    public void ARemovedUploadStaysRemovedWhenTheStateIsAsItWasBefore()
+    {
+        var store = Saved();
+        store.Record(state => state.Uploads["group:7"] = new JellyfinUpload { ItemId = "item", ImageId = Image(7), Tag = "tag" });
+        var left = File.ReadAllText(RecentPath);
+        store.Update(state => (true, state.Uploads.Remove("group:7")));
+
+        // As if the file could not be deleted.
+        File.WriteAllText(RecentPath, left);
+
+        Assert.Empty(new StateStore(StatePath).Read(state => state.Uploads.Keys.ToArray()));
+    }
+
+    [Fact]
+    public void AStateFileFromAnOlderVersionIsReadAndAddedTo()
+    {
+        File.WriteAllText(StatePath, $$"""{ "Assigned": { "4": "{{Image(4)}}" } }""");
+
+        new StateStore(StatePath).Record(state => state.Assigned[5] = Image(5));
+
+        Assert.True(File.Exists(RecentPath));
+        Assert.Equal([4, 5], new StateStore(StatePath).Read(state => state.Assigned.Keys.Order().ToArray()));
     }
 
     [Fact]

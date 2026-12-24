@@ -130,7 +130,7 @@ Each show starts with a preview of its show poster beside its seasons' posters, 
 
 **Apply all** applies every pending change after a second click, and the summary line then reports how many posters were set and uploaded and how many failed. Shoko shows the page in a sandboxed frame that blocks browser dialogs, so the page never uses them.
 
-A preferred poster set outside this plugin is never replaced unless you choose that here. Choices are kept in `state.json` in the plugin's data folder, which Shoko includes in its backups.
+A preferred poster set outside this plugin is never replaced unless you choose that here. Choices are kept in `state.json` in the plugin's data folder, which Shoko includes in its backups. While posters are being applied, or after a crash, the newest changes are in `state.recent.jsonl` beside it. If you copy or restore the files yourself, stop Shoko first and keep the two together: when you restore a `state.json` without a `state.recent.jsonl`, delete the one that is there.
 
 ## Scheduled actions
 

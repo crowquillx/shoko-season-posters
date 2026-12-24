@@ -49,6 +49,13 @@ public sealed class AppliedShowPoster
 
 public sealed class PluginState
 {
+    /// <summary>
+    /// A new ID for every save, so no two saved files are the same even when they hold the same choices. Files from
+    /// older versions have none, and those versions ignore it.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public Guid SaveId { get; set; }
+
     /// <summary>The poster this plugin last made preferred, per series. Anything else preferred was set by someone else.</summary>
     public Dictionary<int, Guid> Assigned { get; set; } = [];
 
@@ -143,8 +150,9 @@ public sealed class StateStore
     internal const int MaxRecent = 128;
 
     /// <summary>
-    /// How often recorded entries are forced onto the disk, in milliseconds. A crash of the server loses none of them
-    /// either way; this bounds what a power cut can lose.
+    /// The least time between forcing recorded entries onto the disk, in milliseconds. A crash of the server loses none
+    /// of them either way. A power cut can lose those since the last time, and only the next entry or
+    /// <see cref="Flush"/> forces them out, so that is longer than this when the next entry takes longer.
     /// </summary>
     private const int SyncInterval = 1000;
 
@@ -158,7 +166,10 @@ public sealed class StateStore
     /// <summary>The state file the recorded entries add to, or null when the next change has to save all of it.</summary>
     private SavedFile? _saved;
 
-    /// <summary>How many recorded entries the state file does not have yet, and the length of the file they are in.</summary>
+    /// <summary>Whether the state has changes the state file does not, recorded beside it or not saved at all.</summary>
+    private bool _unsaved;
+
+    /// <summary>How many recorded entries the small file holds, and its length.</summary>
     private int _recentCount;
     private long _recentLength;
     private long _syncedAt;
@@ -183,7 +194,11 @@ public sealed class StateStore
             var state = _state ??= Load();
             var (result, changed) = change(state);
             if (changed)
+            {
+                _unsaved = true;
                 Save(state);
+            }
+
             return result;
         }
     }
@@ -209,20 +224,21 @@ public sealed class StateStore
         {
             var state = _state ??= Load();
             set(state);
+            _unsaved = true;
             if (_saved is null || _recentCount + 1 >= MaxRecent || !_saved.IsUnchanged(_path) || !TryAppend(_saved, set))
                 Save(state);
         }
     }
 
     /// <summary>
-    /// Moves the recorded entries into the state file. They are safe where they are when that fails, so it is left for
-    /// the next save.
+    /// Moves the recorded entries into the state file, with any change an earlier save failed on. When that fails, the
+    /// recorded entries stay where they are and the next save tries again.
     /// </summary>
     public void Flush()
     {
         lock (_lock)
         {
-            if (_recentCount == 0 || _state is null)
+            if (!_unsaved || _state is null)
                 return;
 
             try
@@ -250,6 +266,7 @@ public sealed class StateStore
         _state = state;
         _saved = saved;
         _recentCount = recent.Count;
+        _unsaved = recent.Count > 0;
 
         // The server stopped in the middle of a pass. Saving also gets rid of a last line that was cut off.
         Flush();
@@ -279,7 +296,7 @@ public sealed class StateStore
         return recent;
     }
 
-    /// <returns>Whether the entries were added, which they are not when something else changed the file.</returns>
+    /// <returns>Whether the entries were added, which they are not when the file cannot be written or something else changed it.</returns>
     private bool TryAppend(SavedFile saved, Action<PluginState> set)
     {
         var added = new PluginState();
@@ -290,8 +307,9 @@ public sealed class StateStore
 
         // A line that fails halfway must not get another one behind it, so the next change then saves everything.
         _saved = null;
-        using (var file = new FileStream(_recentPath, first ? FileMode.Create : FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, bufferSize: 0))
+        try
         {
+            using var file = new FileStream(_recentPath, first ? FileMode.Create : FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, bufferSize: 0);
             if (!first && file.Length != _recentLength)
                 return false;
 
@@ -303,6 +321,10 @@ public sealed class StateStore
                 file.Flush(flushToDisk: true);
                 _syncedAt = Environment.TickCount64;
             }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
 
         _recentCount++;
@@ -316,16 +338,19 @@ public sealed class StateStore
         _saved = null;
         Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
         var temporary = _path + ".tmp";
+        state.SaveId = Guid.NewGuid();
         var text = JsonSerializer.Serialize(state, Options);
         using (var file = File.Create(temporary))
         {
-            // Without this, a power cut soon after the move can leave an empty state file.
+            // Without this, a power cut soon after the move can leave an empty state file. The move itself is not forced
+            // out, so a power cut can still bring back the previous file.
             file.Write(Encoding.UTF8.GetBytes(text));
             file.Flush(flushToDisk: true);
         }
 
         File.Move(temporary, _path, overwrite: true);
         _saved = SavedFile.Of(_path, text);
+        _unsaved = false;
         _recentCount = 0;
         try
         {

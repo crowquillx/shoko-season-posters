@@ -154,6 +154,36 @@ public sealed class JellyfinShowPostersTests : IDisposable
         Assert.Equal([Id(0), Id(2)], _jellyfin.Uploaded);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UploadsAreForgottenInOneSave(bool apply)
+    {
+        Record(20);
+        _jellyfin.Items.Clear();
+
+        // The first save fails, so only what was removed before it is gone from memory.
+        Directory.CreateDirectory(Path.Combine(_folder, "state.json.tmp"));
+        await Assert.ThrowsAnyAsync<Exception>(() => apply
+            ? _posters.SyncAsync(Enumerable.Range(0, 20).Select(index => Plan($"show{index}", index, index)).ToArray(), CancellationToken.None)
+            : _posters.ReconcileAsync(CancellationToken.None));
+
+        Assert.Equal(0, Recorded);
+    }
+
+    [Fact]
+    public async Task ACheckLeavesEveryUploadInTheStateFile()
+    {
+        Record(2);
+        _jellyfin.Items[Id(1)].Tag = "replaced";
+        var service = new PosterService(null!, null!, _store, _posters, null!, null!, null!);
+
+        Assert.Equal((1, 0), await service.ReconcileJellyfinAsync(CancellationToken.None));
+
+        Assert.Equal([Path.Combine(_folder, "state.json")], Directory.GetFiles(_folder));
+        Assert.Equal("upload1", new StateStore(Path.Combine(_folder, "state.json")).Read(state => state.Uploads["show1"].Tag));
+    }
+
     [Fact]
     public async Task ARecordChangedDuringACheckIsKept()
     {
