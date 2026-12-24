@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
@@ -40,6 +42,10 @@ public sealed class FingerprintService
     private const int DownloadAttempts = 4;
     private static readonly TimeSpan LongestRetryDelay = TimeSpan.FromSeconds(30);
     private const long MaxDownloadBytes = 20 * 1024 * 1024;
+    private static readonly TimeSpan DownloadTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>For asking again after no answer, when a server that is back answers soon.</summary>
+    private static readonly TimeSpan RetryTimeout = TimeSpan.FromSeconds(10);
 
     private readonly IImageManager _images;
     private readonly IHttpClientFactory _http;
@@ -47,22 +53,46 @@ public sealed class FingerprintService
     private readonly string _path;
     private readonly Lock _lock = new();
     private readonly HashSet<Guid> _failed = [];
+    private readonly Dictionary<Guid, RetryLater> _retries = [];
+    private readonly ConcurrentDictionary<string, ImageSource> _sources = new(StringComparer.OrdinalIgnoreCase);
+    private readonly TimeProvider _clock;
+    private readonly SemaphoreSlim _saving = new(1, 1);
     private readonly SemaphoreSlim _decoding = new(Decodes, Decodes);
     private Dictionary<Guid, PosterFingerprint>? _known;
     private volatile bool _decoderMissing;
+
+    /// <summary>Counts changes to the fingerprints, to tell whether the file is behind.</summary>
+    private long _version;
+    private long _savedVersion;
 
     public FingerprintService(IImageManager images, IHttpClientFactory http, PluginPaths<Plugin> paths, ILogger<FingerprintService> logger)
         : this(images, http, Path.Combine(paths.DatabasePath, "fingerprints.json"), logger)
     {
     }
 
-    internal FingerprintService(IImageManager images, IHttpClientFactory http, string path, ILogger<FingerprintService> logger)
+    internal FingerprintService(IImageManager images, IHttpClientFactory http, string path, ILogger<FingerprintService> logger, TimeProvider? clock = null)
     {
         _images = images;
         _http = http;
         _path = path;
         _logger = logger;
+        _clock = clock ?? TimeProvider.System;
     }
+
+    private enum Failure
+    {
+        /// <summary>Asking again would not help: the poster is gone, or is not an image.</summary>
+        Permanent,
+
+        /// <summary>This poster may well work later.</summary>
+        Temporary,
+
+        /// <summary>The poster's source is being left alone, which says nothing about the poster.</summary>
+        SourceDown,
+    }
+
+    /// <summary>The least time between saves during a long run, which is about what a crash costs unless the disk is slow.</summary>
+    internal TimeSpan SaveInterval { get; init; } = TimeSpan.FromSeconds(10);
 
     /// <summary>False once decoding has failed for want of Magick.NET, after which no more fingerprints are made.</summary>
     public bool CanDecode => !_decoderMissing;
@@ -74,9 +104,10 @@ public sealed class FingerprintService
     }
 
     /// <summary>
-    /// Fingerprints the posters given as uniqueness key to image ID, skipping ones already known or that failed
-    /// before. Returns how many were added.
+    /// Fingerprints the posters given as uniqueness key to image ID, skipping ones already known, ones that can't be
+    /// fingerprinted, and ones that failed too recently to ask for again. Returns how many were added.
     /// </summary>
+    /// <remarks>Fingerprints are saved along the way, and also when the work is cancelled.</remarks>
     /// <param name="wanted">The posters, as uniqueness key to image ID.</param>
     /// <param name="cancellationToken">Cancels the work.</param>
     /// <param name="progress">Where to report how many of the posters to fingerprint are done, or null.</param>
@@ -90,7 +121,10 @@ public sealed class FingerprintService
         lock (_lock)
         {
             var known = Known();
-            todo = wanted.Where(pair => !known.ContainsKey(pair.Key) && !_failed.Contains(pair.Key)).ToArray();
+            var now = _clock.GetUtcNow();
+            todo = wanted.Where(pair => !known.ContainsKey(pair.Key)
+                && !_failed.Contains(pair.Key)
+                && !(_retries.TryGetValue(pair.Key, out var retry) && now < retry.At)).ToArray();
         }
 
         if (todo.Length == 0)
@@ -101,13 +135,21 @@ public sealed class FingerprintService
         var range = new ProgressRange(progress);
         range.Report(0);
         var lanes = todo.ToLookup(pair => IsTmdbDownload(pair.Value));
-        await Task.WhenAll(RunAsync(lanes[true], TmdbParallelism), RunAsync(lanes[false], Parallelism)).ConfigureAwait(false);
-
-        if (added > 0)
+        using var finished = new CancellationTokenSource();
+        var saving = SaveRegularlyAsync(finished.Token);
+        try
         {
-            lock (_lock)
-                Save();
-            _logger.LogDebug("Season Posters fingerprinted {Added} of {Wanted} posters.", added, todo.Length);
+            await Task.WhenAll(RunAsync(lanes[true], TmdbParallelism), RunAsync(lanes[false], Parallelism)).ConfigureAwait(false);
+        }
+        finally
+        {
+            await finished.CancelAsync().ConfigureAwait(false);
+            await saving.ConfigureAwait(false);
+            if (added > 0)
+            {
+                await SaveAsync().ConfigureAwait(false);
+                _logger.LogDebug("Season Posters fingerprinted {Added} of {Wanted} posters.", added, todo.Length);
+            }
         }
 
         return added;
@@ -117,23 +159,31 @@ public sealed class FingerprintService
 
         async ValueTask AddOneAsync(KeyValuePair<Guid, Guid> pair, CancellationToken token)
         {
-            var fingerprint = await ReadAsync(pair.Value, token).ConfigureAwait(false);
-            int finished;
+            var (fingerprint, failure) = await ReadAsync(pair.Value, token).ConfigureAwait(false);
+            int doneNow;
             lock (_lock)
             {
-                finished = ++done;
-                if (fingerprint is null)
+                doneNow = ++done;
+                if (fingerprint is not null)
+                {
+                    Known()[pair.Key] = fingerprint;
+                    _retries.Remove(pair.Key);
+                    _version++;
+                    added++;
+                }
+                else if (failure is Failure.Permanent)
                 {
                     _failed.Add(pair.Key);
                 }
                 else
                 {
-                    Known()[pair.Key] = fingerprint;
-                    added++;
+                    var retry = _retries.GetValueOrDefault(pair.Key);
+                    var now = _clock.GetUtcNow();
+                    _retries[pair.Key] = failure is Failure.SourceDown ? retry.AfterSkip(now) : retry.AfterFailure(now);
                 }
             }
 
-            range.Report(finished, todo.Length);
+            range.Report(doneNow, todo.Length);
         }
     }
 
@@ -144,25 +194,27 @@ public sealed class FingerprintService
 
     private string? ThumbnailUrl(IImage image) => RemoteImages.Url(_images, image, "w185");
 
-    private async Task<PosterFingerprint?> ReadAsync(Guid imageId, CancellationToken cancellationToken)
+    /// <summary>Returns the poster's fingerprint, or null and why there is none.</summary>
+    private async Task<(PosterFingerprint? Fingerprint, Failure Failure)> ReadAsync(Guid imageId, CancellationToken cancellationToken)
     {
         try
         {
             var image = _images.GetImageByID(imageId);
             if (image is null)
-                return null;
+                return (null, Failure.Permanent);
 
             var data = image.IsAvailable ? await ReadLocalAsync(image, cancellationToken).ConfigureAwait(false) : null;
+            var failure = Failure.Permanent;
             if (data is null && ThumbnailUrl(image) is { } url)
-                data = await DownloadAsync(url, cancellationToken).ConfigureAwait(false);
+                (data, failure) = await DownloadAsync(url, cancellationToken).ConfigureAwait(false);
 
             if (data is null)
-                return null;
+                return (null, failure);
 
             await _decoding.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                return Decode(data) is { } pixels ? new PosterFingerprint(pixels) : null;
+                return (Decode(data) is { } pixels ? new PosterFingerprint(pixels) : null, Failure.Permanent);
             }
             finally
             {
@@ -178,7 +230,9 @@ public sealed class FingerprintService
 #pragma warning restore CA1031
         {
             _logger.LogDebug(exception, "Season Posters could not fingerprint image {ImageId}.", imageId);
-            return null;
+
+            // A file that can't be read now may be on a disk that is only away.
+            return (null, exception is IOException or UnauthorizedAccessException ? Failure.Temporary : Failure.Permanent);
         }
     }
 
@@ -215,31 +269,69 @@ public sealed class FingerprintService
         }
     }
 
-    private async Task<byte[]?> DownloadAsync(string url, CancellationToken cancellationToken)
+    /// <summary>
+    /// Returns the image at an address, or null and why there is none. A lost connection or a busy source is given a
+    /// few more tries, unless the source as a whole has stopped answering.
+    /// </summary>
+    private async Task<(byte[]? Data, Failure Failure)> DownloadAsync(string url, CancellationToken cancellationToken)
     {
-        var client = _http.CreateClient(HttpClientName);
+        var address = new Uri(url);
+        var source = _sources.GetOrAdd(address.Host, _ => new ImageSource(_clock));
+        var timeLimit = source.IsDoubtful ? RetryTimeout : DownloadTimeout;
         for (var attempt = 1; ; attempt++)
         {
-            TimeSpan delay;
-            using (var response = await client.GetAsync(new Uri(url), HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false))
+            if (!source.CanAsk)
+                return (null, Failure.SourceDown);
+
+            var delay = TimeSpan.FromSeconds(1 << attempt);
+            var tryAgain = true;
+            TimeSpan? leftAlone;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(timeLimit);
+            try
             {
+                using var response = await _http.CreateClient(HttpClientName).GetAsync(address, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
                 if (response.IsSuccessStatusCode)
                 {
-                    return response.Content.Headers.ContentLength > MaxDownloadBytes
+                    timeout.CancelAfter(DownloadTimeout);
+                    var data = response.Content.Headers.ContentLength > MaxDownloadBytes
                         ? null
-                        : await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+                        : await response.Content.ReadAsByteArrayAsync(timeout.Token).ConfigureAwait(false);
+                    source.Answered();
+                    return (data, Failure.Permanent);
                 }
 
-                if (attempt == DownloadAttempts || response.StatusCode is not (HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable))
-                    return null;
+                if (!IsTemporary(response.StatusCode))
+                {
+                    source.Answered();
+                    return (null, Failure.Permanent);
+                }
 
                 // Waiting keeps this poster's place, so a source that asks for less soon gets less.
-                delay = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(1 << attempt);
+                delay = response.Headers.RetryAfter?.Delta ?? delay;
+                tryAgain = response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable;
+                leftAlone = source.Failed(busy: true);
+            }
+            catch (Exception exception) when (exception is HttpRequestException or IOException or OperationCanceledException && !cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogDebug(exception, "Season Posters could not download {Url}.", url);
+                timeLimit = RetryTimeout;
+                leftAlone = source.Failed(busy: false);
             }
 
-            await Task.Delay(delay < LongestRetryDelay ? delay : LongestRetryDelay, cancellationToken).ConfigureAwait(false);
+            if (leftAlone is { } wait)
+                _logger.LogWarning("Season Posters gets no images from {Host}, so its posters go unchecked for lookalikes. Scans will ask it again in {Minutes} minutes.", address.Host, wait.TotalMinutes);
+            if (!source.CanAsk)
+                return (null, Failure.SourceDown);
+            if (!tryAgain || attempt == DownloadAttempts)
+                return (null, Failure.Temporary);
+
+            await Task.Delay(delay < LongestRetryDelay ? delay : LongestRetryDelay, _clock, cancellationToken).ConfigureAwait(false);
         }
     }
+
+    private static bool IsTemporary(HttpStatusCode status)
+        => status is HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout or >= HttpStatusCode.InternalServerError;
 
     private Dictionary<Guid, PosterFingerprint> Known()
         => _known ??= Load();
@@ -257,15 +349,59 @@ public sealed class FingerprintService
         }
     }
 
-    private void Save()
+    /// <summary>
+    /// Saves now and then until stopped. The time between saves grows with how long they take, so a slow disk is not
+    /// kept busy, and a failed save is left for the end of the run.
+    /// </summary>
+    private async Task SaveRegularlyAsync(CancellationToken stop)
     {
+        var interval = SaveInterval;
+        while (true)
+        {
+            await Task.Delay(interval, stop).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (stop.IsCancellationRequested)
+                return;
+
+            var started = Stopwatch.GetTimestamp();
+            if (!await SaveAsync().ConfigureAwait(false))
+                return;
+
+            var pause = Stopwatch.GetElapsedTime(started) * 20;
+            interval = pause > SaveInterval ? pause : SaveInterval;
+        }
+    }
+
+    /// <summary>
+    /// Saves the fingerprints unless the file already has them all. It writes a copy, so <see cref="Find"/> never waits
+    /// for the disk. Returns false when they could not be stored.
+    /// </summary>
+    private async Task<bool> SaveAsync()
+    {
+        await _saving.WaitAsync().ConfigureAwait(false);
         try
         {
-            FingerprintStore.Write(_path, Known());
+            Dictionary<Guid, PosterFingerprint> copy;
+            long version;
+            lock (_lock)
+            {
+                version = _version;
+                if (version == _savedVersion)
+                    return true;
+                copy = new(Known());
+            }
+
+            FingerprintStore.Write(_path, copy);
+            _savedVersion = version;
+            return true;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             _logger.LogWarning(exception, "Season Posters could not store its fingerprints. They stay in memory until a restart.");
+            return false;
+        }
+        finally
+        {
+            _saving.Release();
         }
     }
 }
