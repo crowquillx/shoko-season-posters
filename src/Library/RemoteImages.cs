@@ -16,4 +16,10 @@ internal static class RemoteImages
             ? null
             : template.Replace("/original/", $"/{size}/", StringComparison.Ordinal).Replace("{0}", image.ResourceID, StringComparison.Ordinal);
     }
+
+    /// <summary>As <see cref="Url"/>, but null when the source only offers the original.</summary>
+    public static string? SmallUrl(IImageManager images, IImage image, string size)
+        => images.GetTemplateUrlForSource(image.Source)?.Contains("/original/", StringComparison.Ordinal) == true
+            ? Url(images, image, size)
+            : null;
 }

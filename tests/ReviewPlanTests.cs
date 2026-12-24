@@ -52,6 +52,17 @@ public class ReviewPlanTests
     }
 
     [Fact]
+    public void APosterOnDiskIsSentWithItsThumbnailApartFromTheRemotePreview()
+    {
+        var plan = Plan();
+        var onDisk = Season[1] with { IsAvailable = true, RemotePreviewUrl = null, ThumbnailUrl = "https://example.org/small.jpg" };
+        var poster = SentPlan(plan with { Series = [plan.Series[0] with { Alternatives = [onDisk] }] }).GetProperty("series")[0].GetProperty("poster");
+
+        Assert.Equal(onDisk.ThumbnailUrl, poster.GetProperty("thumbnailUrl").GetString());
+        Assert.Equal(JsonValueKind.Null, poster.GetProperty("remotePreviewUrl").ValueKind);
+    }
+
+    [Fact]
     public void SpecialsWithoutTheirOwnPosterGetTheMainSeasons()
         => Assert.Equal(Season[1].ImageId, Id(SentPlan(Plan()).GetProperty("specialsPoster")));
 
