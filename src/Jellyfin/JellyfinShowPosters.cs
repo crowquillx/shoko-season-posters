@@ -210,11 +210,7 @@ public sealed class JellyfinShowPosters(
 
             await client.UploadPrimaryImageAsync(url, key, itemId, bytes, image.ContentType, cancellationToken).ConfigureAwait(false);
             var after = await client.GetShowAsync(url, key, itemId, cancellationToken).ConfigureAwait(false);
-            store.Update(state =>
-            {
-                state.Uploads[showKey] = new JellyfinUpload { ItemId = itemId, ImageId = imageId, Tag = after?.PrimaryTag ?? string.Empty };
-                return (true, true);
-            });
+            store.Record(state => state.Uploads[showKey] = new JellyfinUpload { ItemId = itemId, ImageId = imageId, Tag = after?.PrimaryTag ?? string.Empty });
             return true;
         }
         catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)

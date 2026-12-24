@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Shoko.Abstractions.Plugin;
@@ -64,6 +66,24 @@ public sealed class PluginState
 
     /// <summary>The logo this plugin last made preferred, per series. Any other preferred logo was picked by someone else.</summary>
     public Dictionary<int, Guid> AssignedLogos { get; set; } = [];
+
+    /// <summary>Adds every entry to another state, replacing the ones it has.</summary>
+    internal void CopyTo(PluginState other)
+    {
+        Copy(Assigned, other.Assigned);
+        Copy(Pins, other.Pins);
+        Copy(Shows, other.Shows);
+        Copy(Uploads, other.Uploads);
+        Copy(ShowPosters, other.ShowPosters);
+        Copy(AssignedLogos, other.AssignedLogos);
+
+        static void Copy<TKey, TValue>(Dictionary<TKey, TValue> from, Dictionary<TKey, TValue> to)
+            where TKey : notnull
+        {
+            foreach (var (key, value) in from)
+                to[key] = value;
+        }
+    }
 }
 
 internal static class ShowPosterRecords
@@ -109,19 +129,50 @@ internal static class ShowPosterRecords
 }
 
 /// <summary>Keeps the state file in the plugin's data folder, which the server includes in its own backups.</summary>
+/// <remarks>
+/// The state file holds the whole library, so writing it after every poster of a pass takes longer than it should.
+/// <see cref="Record"/> adds a line to a small file beside it instead. The first line of that file is the hash of the
+/// state file it adds to, so it is ignored once the state file has been saved again, restored from a backup or deleted.
+/// </remarks>
 public sealed class StateStore
 {
+    /// <summary>
+    /// The state file is saved after this many recorded entries. It bounds the size of the small file, and what is lost
+    /// when an older version of the plugin, which does not read that file, starts after a crash.
+    /// </summary>
+    internal const int MaxRecent = 128;
+
+    /// <summary>
+    /// How often recorded entries are forced onto the disk, in milliseconds. A crash of the server loses none of them
+    /// either way; this bounds what a power cut can lose.
+    /// </summary>
+    private const int SyncInterval = 1000;
+
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
+    private static readonly JsonSerializerOptions LineOptions = new() { Converters = { new JsonStringEnumConverter() } };
     private readonly Lock _lock = new();
     private readonly string _path;
+    private readonly string _recentPath;
     private PluginState? _state;
+
+    /// <summary>The state file the recorded entries add to, or null when the next change has to save all of it.</summary>
+    private SavedFile? _saved;
+
+    /// <summary>How many recorded entries the state file does not have yet, and the length of the file they are in.</summary>
+    private int _recentCount;
+    private long _recentLength;
+    private long _syncedAt;
 
     public StateStore(PluginPaths<Plugin> paths)
         : this(Path.Combine(paths.DatabasePath, "state.json"))
     {
     }
 
-    internal StateStore(string path) => _path = path;
+    internal StateStore(string path)
+    {
+        _path = path;
+        _recentPath = Path.ChangeExtension(path, ".recent.jsonl");
+    }
 
     /// <summary>Reads or changes the state under a lock, saving afterwards when <paramref name="change"/> says something changed.</summary>
     public T Update<T>(Func<PluginState, (T Result, bool Changed)> change)
@@ -144,19 +195,161 @@ public sealed class StateStore
             return read(_state ??= Load());
     }
 
+    /// <summary>
+    /// Adds or replaces entries and has them in a file when it returns, without writing the whole state each time.
+    /// Call <see cref="Flush"/> after the last one.
+    /// </summary>
+    /// <param name="set">
+    /// Sets the entries. It runs on the state and again on an empty one, so it must not read or remove any.
+    /// </param>
+    public void Record(Action<PluginState> set)
+    {
+        ArgumentNullException.ThrowIfNull(set);
+        lock (_lock)
+        {
+            var state = _state ??= Load();
+            set(state);
+            if (_saved is null || _recentCount + 1 >= MaxRecent || !_saved.IsUnchanged(_path) || !TryAppend(_saved, set))
+                Save(state);
+        }
+    }
+
+    /// <summary>
+    /// Moves the recorded entries into the state file. They are safe where they are when that fails, so it is left for
+    /// the next save.
+    /// </summary>
+    public void Flush()
+    {
+        lock (_lock)
+        {
+            if (_recentCount == 0 || _state is null)
+                return;
+
+            try
+            {
+                Save(_state);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
     private PluginState Load()
     {
         if (!File.Exists(_path))
             return new PluginState();
 
-        return JsonSerializer.Deserialize<PluginState>(File.ReadAllText(_path), Options) ?? new PluginState();
+        var text = File.ReadAllText(_path);
+        var state = JsonSerializer.Deserialize<PluginState>(text, Options) ?? new PluginState();
+        var saved = SavedFile.Of(_path, text);
+        var recent = ReadRecent(saved);
+        foreach (var added in recent)
+            added.CopyTo(state);
+
+        _state = state;
+        _saved = saved;
+        _recentCount = recent.Count;
+
+        // The server stopped in the middle of a pass. Saving also gets rid of a last line that was cut off.
+        Flush();
+        return state;
+    }
+
+    /// <summary>The entries recorded on top of a state file, up to the first line that was not written completely.</summary>
+    private List<PluginState> ReadRecent(SavedFile saved)
+    {
+        var recent = new List<PluginState>();
+        if (!File.Exists(_recentPath))
+            return recent;
+
+        var lines = File.ReadAllLines(_recentPath);
+        if (lines.Length == 0 || lines[0] != saved.Hash)
+            return recent;
+
+        try
+        {
+            foreach (var line in lines.Skip(1))
+                recent.Add(JsonSerializer.Deserialize<PluginState>(line, LineOptions)!);
+        }
+        catch (JsonException)
+        {
+        }
+
+        return recent;
+    }
+
+    /// <returns>Whether the entries were added, which they are not when something else changed the file.</returns>
+    private bool TryAppend(SavedFile saved, Action<PluginState> set)
+    {
+        var added = new PluginState();
+        set(added);
+        var line = JsonSerializer.Serialize(added, LineOptions) + "\n";
+        var first = _recentCount == 0;
+        var bytes = Encoding.UTF8.GetBytes(first ? saved.Hash + "\n" + line : line);
+
+        // A line that fails halfway must not get another one behind it, so the next change then saves everything.
+        _saved = null;
+        using (var file = new FileStream(_recentPath, first ? FileMode.Create : FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, bufferSize: 0))
+        {
+            if (!first && file.Length != _recentLength)
+                return false;
+
+            file.Seek(0, SeekOrigin.End);
+            file.Write(bytes);
+            _recentLength = file.Length;
+            if (Environment.TickCount64 - _syncedAt >= SyncInterval)
+            {
+                file.Flush(flushToDisk: true);
+                _syncedAt = Environment.TickCount64;
+            }
+        }
+
+        _recentCount++;
+        _saved = saved;
+        return true;
     }
 
     private void Save(PluginState state)
     {
+        // Until this succeeds, only another full save writes everything that changed.
+        _saved = null;
         Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
         var temporary = _path + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(state, Options));
+        var text = JsonSerializer.Serialize(state, Options);
+        using (var file = File.Create(temporary))
+        {
+            // Without this, a power cut soon after the move can leave an empty state file.
+            file.Write(Encoding.UTF8.GetBytes(text));
+            file.Flush(flushToDisk: true);
+        }
+
         File.Move(temporary, _path, overwrite: true);
+        _saved = SavedFile.Of(_path, text);
+        _recentCount = 0;
+        try
+        {
+            File.Delete(_recentPath);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // It names the previous state file, so it is ignored from now on.
+        }
+    }
+
+    /// <summary>What the state file held when it was last read or written, and how to notice cheaply that it changed.</summary>
+    private sealed record SavedFile(string Hash, DateTime WrittenAt, long Length)
+    {
+        public static SavedFile Of(string path, string text)
+        {
+            var file = new FileInfo(path);
+            return new SavedFile(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))), file.LastWriteTimeUtc, file.Length);
+        }
+
+        public bool IsUnchanged(string path)
+        {
+            var file = new FileInfo(path);
+            return file.Exists && file.LastWriteTimeUtc == WrittenAt && file.Length == Length;
+        }
     }
 }

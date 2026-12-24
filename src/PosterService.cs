@@ -96,6 +96,7 @@ public sealed class PosterService(
         finally
         {
             _gate.Release();
+            store.Flush();
         }
     }
 
@@ -117,6 +118,7 @@ public sealed class PosterService(
         finally
         {
             _gate.Release();
+            store.Flush();
         }
     }
 
@@ -177,8 +179,17 @@ public sealed class PosterService(
         }
     }
 
-    public Task<(int Uploaded, int Failed)> ReconcileJellyfinAsync(CancellationToken cancellationToken)
-        => jellyfin.ReconcileAsync(cancellationToken);
+    public async Task<(int Uploaded, int Failed)> ReconcileJellyfinAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await jellyfin.ReconcileAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            store.Flush();
+        }
+    }
 
     /// <summary>Stores an uploaded poster and makes it the show's own poster. It is applied with the show.</summary>
     public Task UploadShowPosterAsync(string showKey, Stream stream, string? contentType, CancellationToken cancellationToken)
@@ -338,11 +349,7 @@ public sealed class PosterService(
         }
 
         images.SetPreferredImageForEntity(series, ImageEntityType.Primary, image);
-        store.Update(state =>
-        {
-            state.Assigned[seriesId] = imageId;
-            return (true, true);
-        });
+        store.Record(state => state.Assigned[seriesId] = imageId);
         return true;
     }
 }
