@@ -511,5 +511,6 @@ public class ApiController(
         poster.Rating,
         poster.IsAvailable,
         poster.RemotePreviewUrl,
+        poster.ThumbnailUrl,
     };
 }

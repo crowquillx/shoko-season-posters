@@ -80,8 +80,123 @@
     return large ? remoteUrl.replace('/w342/', '/w780/') : remoteUrl;
   }
 
-  function image(imageId, className, remoteUrl) {
-    return make('img', { src: imageUrl(imageId, remoteUrl), alt: '', loading: 'lazy', className: className ?? '' });
+  /**
+   * Small versions of posters on disk, from their source, since Shoko only serves the original. Shoko's copy replaces
+   * one that fails to load, and all of them while the source does not answer. The browser says nothing about a source
+   * that hangs, so when thumbnails in view stay empty, one small request finds out whether it still answers.
+   */
+  const thumbnails = (() => {
+    // Longer on a slow connection, going by how long this page took to answer, since everything arrives late there.
+    const page = performance.getEntriesByType('navigation')[0];
+    const patience = Math.min(Math.max(4000, 10 * (page ? page.responseStart - page.requestStart : 0)), 15000);
+    const retryAfter = 60000;
+    const maxFailures = 5;
+    const failed = new Set();
+    let failures = 0;
+    let down = false;
+    let heardAt = -Infinity;
+    let askedAt = -Infinity;
+    let asking = false;
+    let timer = null;
+
+    const inView = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) check();
+    });
+
+    function useShoko(node) {
+      inView.unobserve(node);
+      node.src = imageUrl(node.dataset.waitingFor);
+      delete node.dataset.waitingFor;
+    }
+
+    function giveUp() {
+      down = true;
+      document.querySelectorAll('img[data-waiting-for]').forEach(useShoko);
+    }
+
+    // A source that answers but keeps failing, such as with 404, stays given up on.
+    function heard() {
+      down = failures >= maxFailures;
+      heardAt = performance.now();
+    }
+
+    /**
+     * Asks the source for the headers of a thumbnail. Any answer will do, and a late one still counts. Without
+     * credentials the request gets a connection of its own, so it does not wait behind the thumbnails.
+     */
+    async function ask(url) {
+      if (asking) return;
+      asking = true;
+      askedAt = performance.now();
+      const tooLong = setTimeout(giveUp, patience);
+      try {
+        await fetch(url, { method: 'HEAD', mode: 'no-cors', credentials: 'omit', cache: 'no-store', signal: AbortSignal.timeout(retryAfter) });
+        heard();
+      } catch {
+        giveUp();
+      } finally {
+        clearTimeout(tooLong);
+        asking = false;
+      }
+      check();
+    }
+
+    function check() {
+      if (timer !== null || asking || down) return;
+      const node = [...document.querySelectorAll('img[data-waiting-for]')].find((candidate) => {
+        const box = candidate.getBoundingClientRect();
+        return box.width > 0 && box.bottom > 0 && box.top < innerHeight;
+      });
+      if (!node) return;
+      const wait = heardAt + patience - performance.now();
+      if (wait <= 0) {
+        ask(node.src);
+        return;
+      }
+      timer = setTimeout(() => {
+        timer = null;
+        check();
+      }, wait);
+    }
+
+    return {
+      /** Points an image at the small version, or at Shoko's copy when the small one is not to be had. */
+      show(node, imageId, url) {
+        if (down && performance.now() - askedAt > retryAfter) {
+          failures = Math.min(failures, maxFailures - 1);
+          ask(url);
+        }
+        if (down || failed.has(url)) {
+          node.src = imageUrl(imageId);
+          return;
+        }
+        node.dataset.waitingFor = imageId;
+        node.addEventListener('load', () => {
+          if (!node.dataset.waitingFor) return;
+          delete node.dataset.waitingFor;
+          inView.unobserve(node);
+          failures = 0;
+          heard();
+        });
+        node.addEventListener('error', () => {
+          if (!node.dataset.waitingFor) return;
+          failed.add(url);
+          useShoko(node);
+          failures += 1;
+          if (failures >= maxFailures) giveUp();
+          else ask(url);
+        });
+        node.src = url;
+        inView.observe(node);
+      },
+    };
+  })();
+
+  function image(imageId, className, poster) {
+    const node = make('img', { alt: '', loading: 'lazy', className: className ?? '' });
+    if (poster?.thumbnailUrl) thumbnails.show(node, imageId, poster.thumbnailUrl);
+    else node.src = imageUrl(imageId, poster?.remotePreviewUrl);
+    return node;
   }
 
   function isTextless(poster) {
@@ -385,7 +500,7 @@
               className: `choice${poster.imageId === selectedId ? ' selected' : ''}${similar.some((item) => item.likeness === 'SameImage') ? ' same' : similar.length ? ' similar' : ''}`,
               title: [describe(poster), ...similar.map(lookalikeText)].join('\n'),
             },
-            image(poster.imageId, '', poster.remotePreviewUrl),
+            image(poster.imageId, '', poster),
             make('span', { textContent: describe(poster) }),
             poster.imageId === selectedId ? make('span', { className: 'tag', textContent: 'In use' }) : null,
             similar.length ? make('span', { className: 'tag warn', textContent: similar.map(lookalikeText).join('; ') }) : null,
@@ -420,9 +535,8 @@
   }
 
   function previewCard(imageId, poster, label, note, { big = false, lookalike = false } = {}) {
-    const remoteUrl = poster?.remotePreviewUrl;
     const picture = imageId
-      ? image(imageId, 'preview-image', remoteUrl)
+      ? image(imageId, 'preview-image', poster)
       : make('div', { className: 'preview-image empty', textContent: 'No poster' });
     const card = make(
       imageId ? 'button' : 'div',
@@ -562,7 +676,7 @@
 
   function renderSeries(show, series) {
     const poster = series.imageId
-      ? image(series.imageId, 'current', series.poster?.remotePreviewUrl)
+      ? image(series.imageId, 'current', series.poster)
       : make('div', { className: 'current empty', textContent: 'No poster' });
 
     const badges = make('div', { className: 'badges' });

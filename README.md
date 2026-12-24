@@ -118,9 +118,11 @@ Shokofin and the Silo ShokoAnime plugin show a series' preferred logo, and a gro
 The page opens on the entries that need review, and you can filter by reason or search by title. For each entry you can:
 
 - **Keep this poster**, which clears the flag and locks it.
-- **Choose another poster**, including ones Shoko hasn't downloaded. Those are downloaded when chosen, and their thumbnails load from the source, such as TMDB. The chooser filters by language, including textless, and by source, and marks posters that look like one already used in the show. Clicking a poster opens a larger preview, and **Use this poster** chooses it.
+- **Choose another poster**, including ones Shoko hasn't downloaded. Those are downloaded when chosen. The chooser filters by language, including textless, and by source, and marks posters that look like one already used in the show. Clicking a poster opens a larger preview, and **Use this poster** chooses it.
 - **Upload your own.**
 - **Unlock**, which returns the entry to automatic. For a poster set outside this plugin, **Let the plugin choose** hands it over.
+
+Your browser loads the page's small thumbnails from their source, such as TMDB, also for TMDB posters Shoko has downloaded, because Shoko only serves the full-size file. When TMDB can't be reached, downloaded posters are shown from Shoko instead.
 
 A poster you keep, choose or upload is **locked**. No setting, language order, lookalike check or later scan replaces it, and the plugin sets it again if something else changes it, until you unlock it.
 
