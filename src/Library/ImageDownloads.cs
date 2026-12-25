@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using Microsoft.Extensions.Logging;
 using Shoko.Abstractions.Metadata;
@@ -36,10 +37,29 @@ internal static class ImageDownloads
     private static readonly AsyncLocal<Run?> _current = new();
 
     /// <summary>
+    /// The images whose last download failed, numbered in the order they failed. Kept across runs, but not restarts.
+    /// </summary>
+    private static readonly ConcurrentDictionary<Guid, long> _failedBefore = new();
+    private static long _failures;
+
+    /// <summary>
     /// Until the calling async method returns, an image that failed is not tried again, and a source that is down is
     /// left alone.
     /// </summary>
     public static void StartRun() => _current.Value = new Run();
+
+    /// <summary>
+    /// Puts the images whose last download failed at the end, the most recent failure last. Otherwise the same few that
+    /// always fail could have every run give up on their source before it reaches the others.
+    /// </summary>
+    public static IEnumerable<T> FailedLast<T>(this IEnumerable<T> items, Func<T, Guid> imageId)
+        => items.OrderBy(item => _failedBefore.GetValueOrDefault(imageId(item)));
+
+    /// <summary>Whether the image's last download failed, in this run or an earlier one.</summary>
+    public static bool FailedBefore(Guid imageId) => _failedBefore.ContainsKey(imageId);
+
+    /// <summary>For tests, which would otherwise see each other's failures.</summary>
+    internal static void ForgetFailures() => _failedBefore.Clear();
 
     /// <summary>
     /// Downloads those of the images that are not on disk, several at a time. The ones that fail are logged, and
@@ -47,7 +67,7 @@ internal static class ImageDownloads
     /// </summary>
     public static async Task DownloadAllAsync(this IImageManager images, IEnumerable<Guid> imageIds, ILogger logger, ProgressRange progress, CancellationToken cancellationToken)
     {
-        var missing = imageIds.Distinct().Select(id => images.GetImageByID(id)).OfType<IImage>().Where(image => !image.IsAvailable).ToArray();
+        var missing = imageIds.Distinct().Select(id => images.GetImageByID(id)).OfType<IImage>().Where(image => !image.IsAvailable).FailedLast(image => image.ID).ToArray();
         var done = 0;
         var lanes = missing.ToLookup(image => IsOnTmdb(images, image));
         await Task.WhenAll(RunAsync(lanes[true], TmdbParallelism), RunAsync(lanes[false], Parallelism)).ConfigureAwait(false);
@@ -76,6 +96,7 @@ internal static class ImageDownloads
         {
             if (await images.DownloadImage(image).ConfigureAwait(false))
             {
+                _failedBefore.TryRemove(image.ID, out _);
                 run?.Succeeded(image);
                 return true;
             }
@@ -91,6 +112,7 @@ internal static class ImageDownloads
             sourceIsDown = IsSourceDown(exception);
         }
 
+        _failedBefore[image.ID] = Interlocked.Increment(ref _failures);
         logger.LogWarning("Season Posters could not download image {ImageId} from {Source}: {Reason}", image.ID, image.Source, reason);
         if (run?.Failed(image, sourceIsDown) == true)
             logger.LogWarning("Season Posters stopped downloading from {Source} for now, after {Count} failures in a row. The next run tries again.", image.Source, FailuresBeforeGivingUp);
@@ -101,11 +123,11 @@ internal static class ImageDownloads
         => Uri.TryCreate(RemoteImages.Url(images, image, "original"), UriKind.Absolute, out var url)
             && url.Host.Equals(TmdbImageHost, StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Whether the source gave no usable answer, rather than one about this image, such as 404.</summary>
+    /// <summary>Whether the source gave no usable answer, rather than one about this image, such as 404, or a disk that is full.</summary>
     private static bool IsSourceDown(Exception exception) => exception switch
     {
         HttpRequestException { StatusCode: { } status } => (int)status >= 500 || status is HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout,
-        HttpRequestException or OperationCanceledException or IOException => true,
+        HttpRequestException or OperationCanceledException or HttpIOException => true,
         _ => false,
     };
 

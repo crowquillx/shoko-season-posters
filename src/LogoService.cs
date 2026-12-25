@@ -38,10 +38,24 @@ public sealed class LogoService(
             var changed = 0;
             var failed = 0;
             var kept = 0;
+            var postponed = new List<(IShokoSeries Series, Guid ImageId)>();
             foreach (var series in metadata.GetAllShokoSeries())
+                await ApplyToAsync(series, postponed).ConfigureAwait(false);
+            foreach (var (series, _) in postponed.FailedLast(item => item.ImageId))
+                await ApplyToAsync(series, null).ConfigureAwait(false);
+
+            if (changed > 0 || failed > 0)
+                logger.LogInformation("Season Posters set {Changed} logos ({Failed} failed, {Kept} kept).", changed, failed, kept);
+            return new LogoResult(changed, failed, kept);
+
+            async Task ApplyToAsync(IShokoSeries series, List<(IShokoSeries Series, Guid ImageId)>? postponed)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var outcome = await ApplyAsync(series, languages).ConfigureAwait(false);
+                var before = postponed?.Count;
+                var outcome = await ApplyAsync(series, languages, postponed).ConfigureAwait(false);
+                if (postponed?.Count > before)
+                    return;
+
                 switch (outcome)
                 {
                     case true:
@@ -55,10 +69,6 @@ public sealed class LogoService(
                         break;
                 }
             }
-
-            if (changed > 0 || failed > 0)
-                logger.LogInformation("Season Posters set {Changed} logos ({Failed} failed, {Kept} kept).", changed, failed, kept);
-            return new LogoResult(changed, failed, kept);
         }
         finally
         {
@@ -67,8 +77,12 @@ public sealed class LogoService(
         }
     }
 
+    /// <summary>
+    /// Sets the series' logo. When the last download of that logo failed, the series is added to
+    /// <paramref name="postponed"/> instead, unless that is null.
+    /// </summary>
     /// <returns><c>true</c> when the logo changed, <c>false</c> when it could not, and <c>null</c> when it stays.</returns>
-    private async Task<bool?> ApplyAsync(IShokoSeries series, IReadOnlyList<string> languages)
+    private async Task<bool?> ApplyAsync(IShokoSeries series, IReadOnlyList<string> languages, List<(IShokoSeries Series, Guid ImageId)>? postponed)
     {
         var withImages = (IWithImages)series;
         var candidates = withImages.GetImages(new() { ImageType = ImageEntityType.Logo, IsEnabled = true })
@@ -85,6 +99,12 @@ public sealed class LogoService(
         var image = images.GetImageByID(decision.ImageId!.Value);
         if (image is null)
             return false;
+        if (postponed is not null && !image.IsAvailable && ImageDownloads.FailedBefore(image.ID))
+        {
+            postponed.Add((series, image.ID));
+            return null;
+        }
+
         if (!image.IsAvailable && !await images.TryDownloadAsync(image, logger).ConfigureAwait(false))
             return false;
 
