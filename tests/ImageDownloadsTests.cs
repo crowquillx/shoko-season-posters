@@ -27,6 +27,8 @@ public sealed class ImageDownloadsTests : IDisposable
 
     private readonly string _folder = Directory.CreateTempSubdirectory("season-posters").FullName;
 
+    public ImageDownloadsTests() => ImageDownloads.ForgetFailures();
+
     public void Dispose() => Directory.Delete(_folder, recursive: true);
 
     [Fact]
@@ -92,6 +94,45 @@ public sealed class ImageDownloadsTests : IDisposable
     }
 
     [Fact]
+    public async Task PostersThatAlwaysFailDoNotKeepTheOthersFromBeingSet()
+    {
+        var shoko = new FakeShoko(100, FirstTenOfTmdbAlwaysFail);
+        var posters = Posters(shoko);
+
+        await posters.ApplyAsync(null, CancellationToken.None);
+        Assert.InRange(shoko.Preferred.Count, 50, 89);
+
+        for (var run = 0; run < 3; run++)
+            await posters.ApplyAsync(null, CancellationToken.None);
+        Assert.Equal(90, shoko.Preferred.Count);
+    }
+
+    [Fact]
+    public async Task LogosThatAlwaysFailDoNotKeepTheOthersFromBeingSet()
+    {
+        var shoko = new FakeShoko(100, FirstTenOfTmdbAlwaysFail);
+        var logos = Logos(shoko);
+
+        Assert.Equal(new LogoResult(50, 50, 0), await logos.ApplyAsync(CancellationToken.None));
+
+        for (var run = 0; run < 3; run++)
+            await logos.ApplyAsync(CancellationToken.None);
+        Assert.Equal(90, shoko.Preferred.Count);
+        Assert.Equal(new LogoResult(0, 10, 90), await logos.ApplyAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ADiskErrorDoesNotCountAsTheSourceBeingDown()
+    {
+        var shoko = new FakeShoko(60, (id, _) => id != FakeShoko.Id(60) ? throw new IOException("Permission denied") : Task.FromResult(true));
+
+        var result = await Posters(shoko).ApplyAsync(null, CancellationToken.None);
+
+        Assert.Equal((1, 59), (result.Changed, result.Failed));
+        Assert.Equal(60, shoko.Asked.Count);
+    }
+
+    [Fact]
     public async Task TmdbPostersDownloadSeveralAtOnceAndOthersFewer()
     {
         var shoko = new FakeShoko(100, async (_, _) =>
@@ -114,17 +155,28 @@ public sealed class ImageDownloadsTests : IDisposable
     public async Task CancellingStopsTheDownloads()
     {
         using var cancel = new CancellationTokenSource();
-        var shoko = new FakeShoko(200, async (id, _) =>
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = 0;
+        var shoko = new FakeShoko(200, async (_, _) =>
         {
             await Task.Yield();
-            if (id == FakeShoko.Id(50))
+            var number = Interlocked.Increment(ref started);
+            if (number == 50)
+            {
                 await cancel.CancelAsync();
+                cancelled.SetResult();
+            }
+            else if (number > 50)
+            {
+                await cancelled.Task;
+            }
+
             return true;
         });
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Posters(shoko).ApplyAsync(null, cancel.Token));
 
-        Assert.InRange(shoko.Asked.Count, 1, 199);
+        Assert.InRange(shoko.Asked.Count, 50, 50 + ImageDownloads.TmdbParallelism + ImageDownloads.Parallelism);
         Assert.Empty(shoko.Preferred);
     }
 
@@ -141,6 +193,14 @@ public sealed class ImageDownloadsTests : IDisposable
 
         Assert.Equal(new ApplyResult(2, 1, 0, 1, 1), result);
         Assert.Equal(1, shoko.Asked[FakeShoko.Id(3)]);
+    }
+
+    private static async Task<bool> FirstTenOfTmdbAlwaysFail(Guid id, MetadataSource source)
+    {
+        await Task.Yield();
+        return source == MetadataSource.TMDB && Enumerable.Range(1, 20).Any(number => FakeShoko.Id(number) == id)
+            ? throw new HttpRequestException("500 (Internal Server Error)", null, HttpStatusCode.InternalServerError)
+            : true;
     }
 
     private PosterService Posters(FakeShoko shoko)
