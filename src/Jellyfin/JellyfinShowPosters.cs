@@ -35,13 +35,20 @@ public sealed class JellyfinShowPosters(
     public async Task<(int Uploaded, int Failed)> SyncAsync(IReadOnlyList<ShowPlan> plans, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(plans);
-        foreach (var plan in plans)
+        store.Update(state =>
         {
-            if (plan.IsSiloOnly || plan.JellyfinPosterImageId is null)
-                Forget(plan.Key);
-            if (plan.IsSiloOnly || plan.SpecialsPosterImageId is null)
-                Forget(SpecialsKey(plan.Key));
-        }
+            // One save for all of them, since each takes a while on a slow disk.
+            var removed = false;
+            foreach (var plan in plans)
+            {
+                if (plan.IsSiloOnly || plan.JellyfinPosterImageId is null)
+                    removed |= state.Uploads.Remove(plan.Key);
+                if (plan.IsSiloOnly || plan.SpecialsPosterImageId is null)
+                    removed |= state.Uploads.Remove(SpecialsKey(plan.Key));
+            }
+
+            return (true, removed);
+        });
 
         var wanted = plans
             .Where(plan => !plan.IsSiloOnly && (plan.JellyfinPosterImageId is not null || plan.SpecialsPosterImageId is not null))
@@ -191,18 +198,13 @@ public sealed class JellyfinShowPosters(
                 continue;
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
+            ForgetMissing(batch, items);
             foreach (var (showKey, upload) in batch)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 left--;
-                if (!items.TryGetValue(upload.ItemId, out var item))
-                {
-                    // An apply may have recorded another item since this check began.
-                    store.Update(state => (true, IsCurrent(state, showKey, upload) && state.Uploads.Remove(showKey)));
-                    continue;
-                }
-
-                if (item.PrimaryTag == upload.Tag || !store.Read(state => IsCurrent(state, showKey, upload)))
+                if (!items.TryGetValue(upload.ItemId, out var item) || item.PrimaryTag == upload.Tag || !store.Read(state => IsCurrent(state, showKey, upload)))
                     continue;
 
                 var result = await UploadAsync(client, url, key, showKey, upload.ItemId, upload.ImageId, cancellationToken).ConfigureAwait(false);
@@ -284,11 +286,7 @@ public sealed class JellyfinShowPosters(
 
             await client.UploadPrimaryImageAsync(url, key, itemId, bytes, image.ContentType, cancellationToken).ConfigureAwait(false);
             var after = await client.GetShowAsync(url, key, itemId, cancellationToken).ConfigureAwait(false);
-            store.Update(state =>
-            {
-                state.Uploads[showKey] = new JellyfinUpload { ItemId = itemId, ImageId = imageId, Tag = after?.PrimaryTag ?? string.Empty };
-                return (true, true);
-            });
+            store.Record(state => state.Uploads[showKey] = new JellyfinUpload { ItemId = itemId, ImageId = imageId, Tag = after?.PrimaryTag ?? string.Empty });
             return UploadResult.Uploaded;
         }
         catch (Exception exception) when (IsFailure(exception, cancellationToken))
@@ -298,8 +296,20 @@ public sealed class JellyfinShowPosters(
         }
     }
 
-    private void Forget(string showKey)
-        => store.Update(state => (true, state.Uploads.Remove(showKey)));
+    /// <summary>Forgets the uploads whose items Jellyfin no longer has, in one save.</summary>
+    private void ForgetMissing(IReadOnlyList<KeyValuePair<string, JellyfinUpload>> batch, IReadOnlyDictionary<string, JellyfinShow> items)
+        => store.Update(state =>
+        {
+            var removed = false;
+            foreach (var (showKey, upload) in batch)
+            {
+                // An apply may have recorded another item since this check began.
+                if (!items.ContainsKey(upload.ItemId) && IsCurrent(state, showKey, upload))
+                    removed |= state.Uploads.Remove(showKey);
+            }
+
+            return (true, removed);
+        });
 
     private bool TryGetConnection(out string url, out string key)
     {

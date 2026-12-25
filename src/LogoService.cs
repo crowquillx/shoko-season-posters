@@ -61,6 +61,7 @@ public sealed class LogoService(
         finally
         {
             _gate.Release();
+            store.Flush();
         }
     }
 
@@ -89,11 +90,7 @@ public sealed class LogoService(
         }
 
         images.SetPreferredImageForEntity(series, ImageEntityType.Logo, image);
-        store.Update(state =>
-        {
-            state.AssignedLogos[series.LocalID] = image.ID;
-            return (true, true);
-        });
+        store.Record(state => state.AssignedLogos[series.LocalID] = image.ID);
         return true;
     }
 }

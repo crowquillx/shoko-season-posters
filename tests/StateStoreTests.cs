@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace Shoko.SeasonPosters.Tests;
 
 public sealed class StateStoreTests : IDisposable
@@ -64,6 +66,261 @@ public sealed class StateStoreTests : IDisposable
         var record = new StateStore(path).Read(state => state.ShowPosters["group:933"]);
 
         Assert.Equal((933, 102, image), (record.GroupId, record.MainSeriesId, record.ImageId));
+    }
+
+    [Fact]
+    public void ARecordedPosterIsOnDiskWithoutSavingTheWholeState()
+    {
+        var store = Saved();
+        var before = File.ReadAllText(StatePath);
+
+        store.Record(state => state.Assigned[5] = Image(5));
+        store.Record(state => state.AssignedLogos[6] = Image(6));
+        store.Record(state => state.Uploads["group:7"] = new JellyfinUpload { ItemId = "item", ImageId = Image(7), Tag = "tag" });
+
+        Assert.Equal(before, File.ReadAllText(StatePath));
+        Assert.Equal(Image(5), store.Read(state => state.Assigned[5]));
+        var reloaded = new StateStore(StatePath);
+        Assert.Equal(Image(1), reloaded.Read(state => state.Pins[1]));
+        Assert.Equal(Image(5), reloaded.Read(state => state.Assigned[5]));
+        Assert.Equal(Image(6), reloaded.Read(state => state.AssignedLogos[6]));
+        Assert.Equal(("item", Image(7), "tag"), reloaded.Read(state => (state.Uploads["group:7"].ItemId, state.Uploads["group:7"].ImageId, state.Uploads["group:7"].Tag)));
+    }
+
+    [Fact]
+    public void EveryRecordedEntrySurvivesACrashAtAnyPoint()
+    {
+        var store = Saved();
+        for (var id = 1; id <= (2 * StateStore.MaxRecent) + 3; id++)
+        {
+            store.Record(state => state.Assigned[id] = Image(id));
+
+            // Load a copy, since loading tidies the files up.
+            var copy = CopyFiles();
+            Assert.Equal(Enumerable.Range(1, id), new StateStore(copy).Read(state => state.Assigned.Keys.Order().ToArray()));
+            Assert.True(JsonDocument.Parse(File.ReadAllText(StatePath)).RootElement.GetProperty("Assigned").EnumerateObject().Count() > id - StateStore.MaxRecent);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AfterAFlushOrARestartTheStateFileHoldsEverything(bool restart)
+    {
+        var store = Saved();
+        store.Record(state => state.Assigned[5] = Image(5));
+
+        if (restart)
+            new StateStore(StatePath).Read(_ => true);
+        else
+            store.Flush();
+
+        Assert.False(File.Exists(RecentPath));
+        Assert.Contains(Image(5).ToString(), File.ReadAllText(StatePath), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void EntriesLeftBehindByACrashAfterAFullSaveDoNotReplaceNewerOnes()
+    {
+        var store = Saved();
+        store.Record(state => state.Assigned[5] = Image(5));
+        var left = File.ReadAllText(RecentPath);
+        store.Update(state => (true, (state.Assigned[5] = Image(6)) != default));
+        Assert.False(File.Exists(RecentPath));
+        File.WriteAllText(RecentPath, left);
+
+        Assert.Equal(Image(6), new StateStore(StatePath).Read(state => state.Assigned[5]));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EntriesAreNotAddedToARestoredOrDeletedStateFile(bool delete)
+    {
+        var store = Saved();
+        var backup = File.ReadAllText(StatePath);
+        store.Update(state => (true, (state.Assigned[4] = Image(4)) != default));
+        store.Record(state => state.Assigned[5] = Image(5));
+
+        if (delete)
+            File.Delete(StatePath);
+        else
+            File.WriteAllText(StatePath, backup);
+
+        Assert.Empty(new StateStore(StatePath).Read(state => state.Assigned.Keys.ToArray()));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RecordingSavesEverythingWhenTheStateFileChangedMeanwhile(bool delete)
+    {
+        var store = Saved();
+        store.Record(state => state.Assigned[5] = Image(5));
+        if (delete)
+            File.Delete(StatePath);
+        else
+            File.WriteAllText(StatePath, "{}");
+
+        store.Record(state => state.Assigned[6] = Image(6));
+
+        Assert.Equal([5, 6], new StateStore(StatePath).Read(state => state.Assigned.Keys.Order().ToArray()));
+        Assert.Equal(Image(1), new StateStore(StatePath).Read(state => state.Pins[1]));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("AB12")]
+    [InlineData("not a hash\n{\"Assigned\":{}}\n")]
+    public void AFileOfRecentEntriesWithoutTheRightHashIsIgnored(string text)
+    {
+        Saved();
+        File.WriteAllText(RecentPath, text);
+
+        Assert.Equal(Image(1), new StateStore(StatePath).Read(state => state.Pins[1]));
+    }
+
+    [Fact]
+    public void ALastLineCutOffAnywhereOnlyLosesItself()
+    {
+        var store = Saved();
+        store.Record(state => state.Assigned[5] = Image(5));
+        var whole = new FileInfo(RecentPath).Length;
+        store.Record(state => state.Assigned[6] = Image(6));
+        var state = File.ReadAllText(StatePath);
+        var recent = File.ReadAllBytes(RecentPath);
+
+        for (var length = whole; length < recent.Length - 1; length++)
+        {
+            File.WriteAllText(StatePath, state);
+            File.WriteAllBytes(RecentPath, recent[..(int)length]);
+            var reloaded = new StateStore(StatePath);
+            Assert.Equal([5], reloaded.Read(state => state.Assigned.Keys.ToArray()));
+
+            reloaded.Record(state => state.Assigned[7] = Image(7));
+            Assert.Equal([5, 7], new StateStore(StatePath).Read(state => state.Assigned.Keys.Order().ToArray()));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RecordingSavesEverythingWhenTheRecentEntriesChangedMeanwhile(bool delete)
+    {
+        var store = Saved();
+        store.Record(state => state.Assigned[5] = Image(5));
+        if (delete)
+            File.Delete(RecentPath);
+        else
+            File.AppendAllText(RecentPath, "{");
+
+        store.Record(state => state.Assigned[6] = Image(6));
+
+        Assert.Equal([5, 6], new StateStore(StatePath).Read(state => state.Assigned.Keys.Order().ToArray()));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnEntryThatCouldNotBeWrittenIsWrittenWithTheNextOne(bool first)
+    {
+        var store = Saved();
+        if (!first)
+            store.Record(state => state.Assigned[4] = Image(4));
+        var before = first ? null : File.ReadAllBytes(RecentPath);
+        File.Delete(RecentPath);
+        Directory.CreateDirectory(RecentPath);
+        Directory.CreateDirectory(StatePath + ".tmp");
+        Assert.ThrowsAny<Exception>(() => store.Record(state => state.Assigned[5] = Image(5)));
+        Directory.Delete(StatePath + ".tmp");
+        Directory.Delete(RecentPath);
+        if (before is not null)
+            File.WriteAllBytes(RecentPath, before);
+
+        store.Record(state => state.Assigned[6] = Image(6));
+
+        Assert.Equal(first ? [5, 6] : [4, 5, 6], new StateStore(StatePath).Read(state => state.Assigned.Keys.Order().ToArray()));
+    }
+
+    [Fact]
+    public void RecordingSavesEverythingWhenTheRecentEntriesCannotBeWritten()
+    {
+        var store = Saved();
+        Directory.CreateDirectory(RecentPath);
+
+        store.Record(state => state.Assigned[5] = Image(5));
+
+        Directory.Delete(RecentPath);
+        Assert.Equal(Image(5), new StateStore(StatePath).Read(state => state.Assigned[5]));
+    }
+
+    [Fact]
+    public void AFlushSavesAnEntryThatCouldNotBeWritten()
+    {
+        var store = Saved();
+        Directory.CreateDirectory(RecentPath);
+        Directory.CreateDirectory(StatePath + ".tmp");
+        Assert.ThrowsAny<Exception>(() => store.Record(state => state.Assigned[5] = Image(5)));
+        Directory.Delete(StatePath + ".tmp");
+        Directory.Delete(RecentPath);
+
+        store.Flush();
+
+        Assert.Equal(Image(5), new StateStore(StatePath).Read(state => state.Assigned[5]));
+    }
+
+    [Fact]
+    public void ARemovedUploadStaysRemovedWhenTheStateIsAsItWasBefore()
+    {
+        var store = Saved();
+        store.Record(state => state.Uploads["group:7"] = new JellyfinUpload { ItemId = "item", ImageId = Image(7), Tag = "tag" });
+        var left = File.ReadAllText(RecentPath);
+        store.Update(state => (true, state.Uploads.Remove("group:7")));
+
+        // As if the file could not be deleted.
+        File.WriteAllText(RecentPath, left);
+
+        Assert.Empty(new StateStore(StatePath).Read(state => state.Uploads.Keys.ToArray()));
+    }
+
+    [Fact]
+    public void AStateFileFromAnOlderVersionIsReadAndAddedTo()
+    {
+        File.WriteAllText(StatePath, $$"""{ "Assigned": { "4": "{{Image(4)}}" } }""");
+
+        new StateStore(StatePath).Record(state => state.Assigned[5] = Image(5));
+
+        Assert.True(File.Exists(RecentPath));
+        Assert.Equal([4, 5], new StateStore(StatePath).Read(state => state.Assigned.Keys.Order().ToArray()));
+    }
+
+    [Fact]
+    public void AChoiceThatCouldNotBeSavedIsSavedWithTheNextRecordedEntry()
+    {
+        var store = Saved();
+        Directory.CreateDirectory(StatePath + ".tmp");
+        Assert.ThrowsAny<Exception>(() => store.Update(state => (true, (state.Pins[2] = Image(2)) != default)));
+        Directory.Delete(StatePath + ".tmp");
+
+        store.Record(state => state.Assigned[6] = Image(6));
+
+        Assert.Equal(Image(2), new StateStore(StatePath).Read(state => state.Pins[2]));
+    }
+
+    [Fact]
+    public void AFailedFlushLosesNothing()
+    {
+        var store = Saved();
+        store.Record(state => state.Assigned[5] = Image(5));
+        Directory.CreateDirectory(StatePath + ".tmp");
+
+        store.Flush();
+
+        Assert.Equal(Image(5), new StateStore(StatePath).Read(state => state.Assigned[5]));
+        Directory.Delete(StatePath + ".tmp");
+        store.Flush();
+        Assert.False(File.Exists(RecentPath));
+        Assert.Equal(Image(5), new StateStore(StatePath).Read(state => state.Assigned[5]));
     }
 
     [Fact]
@@ -146,6 +403,29 @@ public sealed class StateStoreTests : IDisposable
         ShowPosterRecords.Update(records, [Show("group:5", 5, show) with { SpecialsPosterImageId = Guid.NewGuid() }], new HashSet<Guid> { show });
 
         Assert.Equal(earlier, records["group:5"].SpecialsImageId);
+    }
+
+    private string StatePath => Path.Combine(_directory, "state.json");
+
+    private string RecentPath => Path.Combine(_directory, "state.recent.jsonl");
+
+    private static Guid Image(int number) => new(number, 0, 0, new byte[8]);
+
+    /// <summary>A store whose state file exists and holds one choice.</summary>
+    private StateStore Saved()
+    {
+        var store = new StateStore(StatePath);
+        store.Update(state => (true, (state.Pins[1] = Image(1)) != default));
+        return store;
+    }
+
+    private string CopyFiles()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(_directory, "copy")).FullName;
+        File.Delete(Path.Combine(folder, "state.recent.jsonl"));
+        foreach (var path in Directory.GetFiles(_directory))
+            File.Copy(path, Path.Combine(folder, Path.GetFileName(path)), overwrite: true);
+        return Path.Combine(folder, "state.json");
     }
 
     private static Planning.ShowPlan Show(string key, int? groupId, Guid? showPoster)
