@@ -44,7 +44,7 @@ public static class PosterRanking
     private static bool IsPosterShaped(PosterCandidate candidate)
         => candidate is not { Width: > 0, Height: > 0 } || (double)candidate.Width.Value / candidate.Height.Value <= WidestPosterRatio;
 
-    private static int LanguageRank(string? language, IReadOnlyList<string> languages)
+    internal static int LanguageRank(string? language, IReadOnlyList<string> languages)
     {
         var code = string.IsNullOrWhiteSpace(language) ? "none" : language.ToLowerInvariant();
         for (var index = 0; index < languages.Count; index++)

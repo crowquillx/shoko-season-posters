@@ -3,18 +3,6 @@ namespace Shoko.SeasonPosters.Planning;
 /// <summary>One logo a series can use, in the order Shoko lists them.</summary>
 public sealed record LogoCandidate(Guid ImageId, string? Language, bool IsAvailable);
 
-/// <summary>What to do with one series' preferred logo.</summary>
-public enum LogoAction
-{
-    /// <summary>Nothing to change.</summary>
-    Keep,
-
-    /// <summary>Make the chosen logo the series' preferred logo.</summary>
-    SetPreferred,
-}
-
-public sealed record LogoDecision(LogoAction Action, Guid? ImageId);
-
 /// <summary>Picks a series' logo by language, the way the poster languages pick posters.</summary>
 public static class LogoChooser
 {
@@ -27,7 +15,7 @@ public static class LogoChooser
         ArgumentNullException.ThrowIfNull(candidates);
         ArgumentNullException.ThrowIfNull(languages);
         return candidates
-            .Select((candidate, order) => (candidate, order, rank: LanguageRank(candidate.Language, languages)))
+            .Select((candidate, order) => (candidate, order, rank: PosterRanking.LanguageRank(candidate.Language?.Trim(), languages)))
             .Where(item => item.rank < languages.Count)
             .OrderBy(item => item.rank)
             .ThenByDescending(item => item.candidate.IsAvailable)
@@ -43,24 +31,13 @@ public static class LogoChooser
     /// <param name="current">The series' preferred logo now.</param>
     /// <param name="assigned">The logo this plugin last made preferred for the series.</param>
     /// <param name="best">The logo <see cref="Choose"/> picked.</param>
-    public static LogoDecision Decide(Guid? current, Guid? assigned, Guid? best)
+    /// <returns>The logo to make preferred, or null to change nothing.</returns>
+    public static Guid? Decide(Guid? current, Guid? assigned, Guid? best)
     {
         if (best is null || current == best)
-            return new LogoDecision(LogoAction.Keep, current);
+            return null;
         if (current is not null && current != assigned)
-            return new LogoDecision(LogoAction.Keep, current);
-        return new LogoDecision(LogoAction.SetPreferred, best);
-    }
-
-    private static int LanguageRank(string? language, IReadOnlyList<string> languages)
-    {
-        var code = string.IsNullOrWhiteSpace(language) ? "none" : language.Trim().ToLowerInvariant();
-        for (var index = 0; index < languages.Count; index++)
-        {
-            if (languages[index] == code)
-                return index;
-        }
-
-        return languages.Count;
+            return null;
+        return best;
     }
 }

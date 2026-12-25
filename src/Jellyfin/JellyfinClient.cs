@@ -6,7 +6,7 @@ using System.Text.Json.Serialization;
 namespace Shoko.SeasonPosters.Jellyfin;
 
 /// <summary>A Jellyfin show or season. A season's <paramref name="IndexNumber"/> is its number, 0 for specials.</summary>
-public sealed record JellyfinShow(string Id, string Name, IReadOnlyDictionary<string, string> ProviderIds, string? PrimaryTag, int? IndexNumber = null);
+public sealed record JellyfinShow(string Id, IReadOnlyDictionary<string, string> ProviderIds, string? PrimaryTag, int? IndexNumber = null);
 
 /// <summary>The few Jellyfin calls the show poster upload needs.</summary>
 public sealed class JellyfinClient(HttpClient http)
@@ -125,7 +125,6 @@ public sealed class JellyfinClient(HttpClient http)
     private static JellyfinShow ToShow(Item item)
         => new(
             item.Id,
-            item.Name ?? string.Empty,
             item.ProviderIds is null ? new Dictionary<string, string>() : new Dictionary<string, string>(item.ProviderIds, StringComparer.OrdinalIgnoreCase),
             item.ImageTags?.GetValueOrDefault("Primary"),
             item.IndexNumber);
@@ -143,9 +142,6 @@ public sealed class JellyfinClient(HttpClient http)
     {
         [JsonPropertyName("Id")]
         public string Id { get; set; } = string.Empty;
-
-        [JsonPropertyName("Name")]
-        public string? Name { get; set; }
 
         [JsonPropertyName("ProviderIds")]
         public Dictionary<string, string>? ProviderIds { get; set; }

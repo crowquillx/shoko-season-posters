@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Shoko.Abstractions.Config;
@@ -16,7 +15,7 @@ using Shoko.SeasonPosters.Imaging;
 using Shoko.SeasonPosters.Jellyfin;
 using Shoko.SeasonPosters.Library;
 using Shoko.SeasonPosters.Planning;
-using Fake = Shoko.SeasonPosters.Tests.LogoServiceTests.Fake;
+using Fake = Shoko.SeasonPosters.Tests.FingerprintServiceTests.Fake;
 
 namespace Shoko.SeasonPosters.Tests;
 
@@ -223,13 +222,7 @@ public sealed class PosterServiceTests : IDisposable
             "GetMovieCrossReferencesForSeries" => Array.Empty<IMetadataMovieCrossReference>(),
             _ => null,
         });
-        var information = (ConfigurationInfo)RuntimeHelpers.GetUninitializedObject(typeof(ConfigurationInfo));
-        var configuration = new ConfigurationProvider<SeasonPostersConfiguration>(Fake.Of<IConfigurationService>((method, _) => method switch
-        {
-            "GetConfigurationInfo" => information,
-            "Load" => new SeasonPostersConfiguration(),
-            _ => null,
-        }));
+        var configuration = new ConfigurationProvider<SeasonPostersConfiguration>(Fake.Of<IConfigurationService>((method, _) => method == "Load" ? new SeasonPostersConfiguration() : null));
         var library = new ShokoLibrary(metadata, Fake.Of<IShokoGroupManager>((method, _) => method switch
         {
             "GetAllGroups" => check?.Broken == true ? throw new InvalidOperationException() : new[] { group },

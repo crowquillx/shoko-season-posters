@@ -140,7 +140,7 @@ public sealed class ImageDownloadsTests : IDisposable
             await Task.Delay(20);
             return true;
         });
-        var progress = new Reports();
+        var progress = new ProgressRangeTests.Recorder();
 
         await Posters(shoko).ApplyAsync(null, CancellationToken.None, progress);
 
@@ -357,12 +357,5 @@ public sealed class ImageDownloadsTests : IDisposable
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             => Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
-    }
-
-    private sealed class Reports : IProgress<decimal>
-    {
-        public List<decimal> Values { get; } = [];
-
-        public void Report(decimal value) => Values.Add(value);
     }
 }

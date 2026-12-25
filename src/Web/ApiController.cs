@@ -233,20 +233,10 @@ public class ApiController(
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(MaxUploadBytes)]
     public async Task<ActionResult> Upload([FromRoute] int seriesId, IFormFile file, CancellationToken cancellationToken)
-    {
-        if (file is null || file.Length == 0)
-            return BadRequest("The file is empty.");
-        if (!images.AllowedMimeTypes.Contains(file.ContentType, StringComparer.OrdinalIgnoreCase))
-            return BadRequest("That file type is not an accepted image type.");
-
-        var stream = file.OpenReadStream();
-        await using (stream.ConfigureAwait(false))
-        {
-            return await posters.PinUploadAsync(seriesId, stream, file.ContentType, cancellationToken).ConfigureAwait(false)
+        => await WithImageAsync(file, async stream =>
+            await posters.PinUploadAsync(seriesId, stream, file.ContentType, cancellationToken).ConfigureAwait(false)
                 ? NoContent()
-                : Problem("The upload was stored, but the poster could not be applied. Check the server log.");
-        }
-    }
+                : Problem("The upload was stored, but the poster could not be applied. Check the server log.")).ConfigureAwait(false);
 
     /// <summary>Returns the series to automatic. This also hands over a poster that was set outside this plugin.</summary>
     [HttpDelete("series/{seriesId:int}/pin")]
@@ -327,17 +317,11 @@ public class ApiController(
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(MaxUploadBytes)]
     public async Task<ActionResult> UploadShowPoster([FromRoute] string showKey, IFormFile file, CancellationToken cancellationToken)
-    {
-        if (file is null || file.Length == 0)
-            return BadRequest("The file is empty.");
-        if (!images.AllowedMimeTypes.Contains(file.ContentType, StringComparer.OrdinalIgnoreCase))
-            return BadRequest("That file type is not an accepted image type.");
-
-        var stream = file.OpenReadStream();
-        await using (stream.ConfigureAwait(false))
+        => await WithImageAsync(file, async stream =>
+        {
             await posters.UploadShowPosterAsync(showKey, stream, file.ContentType, cancellationToken).ConfigureAwait(false);
-        return NoContent();
-    }
+            return NoContent();
+        }).ConfigureAwait(false);
 
     /// <summary>Lets the plugin choose the show poster again.</summary>
     [HttpDelete("shows/{showKey}/poster")]
@@ -363,17 +347,11 @@ public class ApiController(
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(MaxUploadBytes)]
     public async Task<ActionResult> UploadSpecialsPoster([FromRoute] string showKey, IFormFile file, CancellationToken cancellationToken)
-    {
-        if (file is null || file.Length == 0)
-            return BadRequest("The file is empty.");
-        if (!images.AllowedMimeTypes.Contains(file.ContentType, StringComparer.OrdinalIgnoreCase))
-            return BadRequest("That file type is not an accepted image type.");
-
-        var stream = file.OpenReadStream();
-        await using (stream.ConfigureAwait(false))
+        => await WithImageAsync(file, async stream =>
+        {
             await posters.UploadSpecialsPosterAsync(showKey, stream, file.ContentType, cancellationToken).ConfigureAwait(false);
-        return NoContent();
-    }
+            return NoContent();
+        }).ConfigureAwait(false);
 
     /// <summary>Lets the plugin choose the specials poster again.</summary>
     [HttpDelete("shows/{showKey}/specials-poster")]
@@ -395,6 +373,19 @@ public class ApiController(
                 pair => pair.Key.ToString(),
                 pair => pair.Value.Select(item => new { item.UsedBy, Likeness = item.Likeness.ToString() })),
         });
+    }
+
+    /// <summary>Answers 400 unless the upload is an accepted image, and otherwise passes its content on.</summary>
+    private async Task<ActionResult> WithImageAsync(IFormFile file, Func<Stream, Task<ActionResult>> use)
+    {
+        if (file is null || file.Length == 0)
+            return BadRequest("The file is empty.");
+        if (!images.AllowedMimeTypes.Contains(file.ContentType, StringComparer.OrdinalIgnoreCase))
+            return BadRequest("That file type is not an accepted image type.");
+
+        var stream = file.OpenReadStream();
+        await using (stream.ConfigureAwait(false))
+            return await use(stream).ConfigureAwait(false);
     }
 
     private static bool TryParse<T>(string? value, T current, out T parsed)

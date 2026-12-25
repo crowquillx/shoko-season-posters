@@ -35,21 +35,21 @@ public sealed class LogoChooserTests
 
     [Fact]
     public void ASeriesWithoutAPreferredLogoGetsTheBestOne()
-        => Assert.Equal(new LogoDecision(LogoAction.SetPreferred, English), LogoChooser.Decide(null, null, English));
+        => Assert.Equal(English, LogoChooser.Decide(null, null, English));
 
     [Fact]
     public void ALogoSomeoneElsePickedStays()
-        => Assert.Equal(LogoAction.Keep, LogoChooser.Decide(Japanese, null, English).Action);
+        => Assert.Null(LogoChooser.Decide(Japanese, null, English));
 
     [Fact]
     public void ThePluginsOwnEarlierChoiceIsReplaced()
-        => Assert.Equal(new LogoDecision(LogoAction.SetPreferred, English), LogoChooser.Decide(Textless, Textless, English));
+        => Assert.Equal(English, LogoChooser.Decide(Textless, Textless, English));
 
     [Fact]
     public void NothingChangesWithoutABetterLogo()
     {
-        Assert.Equal(LogoAction.Keep, LogoChooser.Decide(English, English, English).Action);
-        Assert.Equal(LogoAction.Keep, LogoChooser.Decide(Textless, Textless, null).Action);
-        Assert.Equal(LogoAction.Keep, LogoChooser.Decide(null, null, null).Action);
+        Assert.Null(LogoChooser.Decide(English, English, English));
+        Assert.Null(LogoChooser.Decide(Textless, Textless, null));
+        Assert.Null(LogoChooser.Decide(null, null, null));
     }
 }

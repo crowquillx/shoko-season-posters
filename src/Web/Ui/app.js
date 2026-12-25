@@ -470,21 +470,20 @@
   function confirmClick(button, prompt, onConfirm) {
     const label = button.textContent;
     let timer = null;
-    button.addEventListener('click', () => {
-      if (timer === null) {
-        button.textContent = prompt();
-        button.classList.add('confirming');
-        timer = setTimeout(() => {
-          timer = null;
-          button.textContent = label;
-          button.classList.remove('confirming');
-        }, 5000);
-        return;
-      }
+    const reset = () => {
       clearTimeout(timer);
       timer = null;
       button.textContent = label;
       button.classList.remove('confirming');
+    };
+    button.addEventListener('click', () => {
+      if (timer === null) {
+        button.textContent = prompt();
+        button.classList.add('confirming');
+        timer = setTimeout(reset, 5000);
+        return;
+      }
+      reset();
       onConfirm();
     });
   }
@@ -1023,6 +1022,11 @@
       || show.series.some((series) => series.looksLike.length > 0);
   }
 
+  function pendingCount() {
+    if (!plan) return 0;
+    return plan.shows.flatMap((show) => show.series).filter((series) => series.action === 'SetPreferred').length + plan.shows.filter((show) => show.showPosterPending).length + plan.shows.filter((show) => show.specialsPosterPending).length;
+  }
+
   /**
    * Lists the shows that match the filters. To replace an unfinished plan, `keep` leaves the sections of
    * shows that did not change, keeps open choosers open, and lists every show that was listed and still matches.
@@ -1048,7 +1052,7 @@
     if (keep) visibleCount = Math.max(visibleCount, shows.findLastIndex((show) => before.has(show.key)) + 1);
     const allSeries = plan.shows.flatMap((show) => show.series);
     const flagged = plan.shows.filter((show) => show.showPosterNeedsReview).length + allSeries.filter((series) => series.needsReview).length;
-    const pending = allSeries.filter((series) => series.action === 'SetPreferred').length + plan.shows.filter((show) => show.showPosterPending).length + plan.shows.filter((show) => show.specialsPosterPending).length;
+    const pending = pendingCount();
     updateReasonFilter(allSeries);
     const showCount = () => {
       el.summary.textContent = `${plan.shows.length} shows, ${flagged} need review, ${pending} changes pending. Showing ${Math.min(shows.length, visibleCount)} of ${shows.length}.`;
@@ -1126,6 +1130,11 @@
     { key: 'jellyfinApiKey', label: 'Jellyfin API key', type: 'password', help: '' },
   ];
 
+  function showSettings(open) {
+    el.settings.hidden = !open;
+    el.settingsToggle.ariaExpanded = String(open);
+  }
+
   async function openSettings() {
     const settings = await call('/settings');
     const inputs = {};
@@ -1170,14 +1179,10 @@
       await call('/settings', { method: 'PUT', json: body });
       el.summary.textContent = 'Saved. Scanning with the new settings… the first scan with lookalike checks can take a few minutes.';
       await reloadAfter('Settings saved.', true);
-      el.settings.hidden = true;
-      el.settingsToggle.ariaExpanded = 'false';
+      showSettings(false);
       el.summary.textContent = `Settings saved. ${el.summary.textContent}`;
     }, 'Saving settings…'));
-    close.addEventListener('click', () => {
-      el.settings.hidden = true;
-      el.settingsToggle.ariaExpanded = 'false';
-    });
+    close.addEventListener('click', () => showSettings(false));
 
     el.settings.replaceChildren(
       make('h2', { textContent: 'Settings' }),
@@ -1188,14 +1193,12 @@
         : null,
       make('div', { className: 'series-actions' }, save, close),
     );
-    el.settings.hidden = false;
-    el.settingsToggle.ariaExpanded = 'true';
+    showSettings(true);
   }
 
   el.settingsToggle.addEventListener('click', () => {
     if (!el.settings.hidden) {
-      el.settings.hidden = true;
-      el.settingsToggle.ariaExpanded = 'false';
+      showSettings(false);
       return;
     }
     run(openSettings, 'Loading settings…').then((ok) => { if (ok && plan) render(); });
@@ -1216,12 +1219,7 @@
   }, 'Applying logos…'));
   confirmClick(
     el.apply,
-    () => {
-      const pending = plan
-        ? plan.shows.flatMap((show) => show.series).filter((series) => series.action === 'SetPreferred').length + plan.shows.filter((show) => show.showPosterPending).length + plan.shows.filter((show) => show.specialsPosterPending).length
-        : 0;
-      return `Click again to apply ${pending} changes`;
-    },
+    () => `Click again to apply ${pendingCount()} changes`,
     () => apply(null, 'Applying every pending change… this can take several minutes.'),
   );
 

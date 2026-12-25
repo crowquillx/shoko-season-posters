@@ -14,7 +14,7 @@ public class JellyfinTests
             providers["Shoko Group"] = group;
         if (series is not null)
             providers["Shoko Series"] = series;
-        return new JellyfinShow(id, id, providers, "tag");
+        return new JellyfinShow(id, providers, "tag");
     }
 
     private static ShowPlan Plan(int? groupId, int mainSeries)
