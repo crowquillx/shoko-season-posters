@@ -15,6 +15,7 @@ public sealed class PinBody
 
 public sealed class ApplyBody
 {
+    /// <summary>The shows to apply, or null for every show. An empty list applies none.</summary>
     public List<string>? ShowKeys { get; set; }
 }
 
@@ -208,7 +209,7 @@ public class ApiController(
     public async Task<ContentResult> Apply([FromBody] ApplyBody body, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(body);
-        var keys = body.ShowKeys is { Count: > 0 } ? body.ShowKeys.ToHashSet(StringComparer.Ordinal) : null;
+        var keys = body.ShowKeys?.ToHashSet(StringComparer.Ordinal);
         return JsonResult(await posters.ApplyAsync(keys, cancellationToken).ConfigureAwait(false));
     }
 

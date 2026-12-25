@@ -47,6 +47,18 @@ public sealed class PosterServiceTests : IDisposable
         Assert.Equal(Poster, new StateStore(path).Read(state => state.Assigned[7]));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OnlyAMissingListOfShowsAppliesEveryShow(bool everyShow)
+    {
+        var store = Store();
+
+        await Controller(store).Apply(new ApplyBody { ShowKeys = everyShow ? null : [] }, CancellationToken.None);
+
+        Assert.Equal(everyShow, store.Read(state => state.Assigned.ContainsKey(7)));
+    }
+
     [Fact]
     public async Task AShowSettingWithAnUnknownNumberIsRefused()
     {
