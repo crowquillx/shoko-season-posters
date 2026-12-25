@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Shoko.Abstractions.Config;
 using Shoko.Abstractions.Metadata.Services;
+using Shoko.SeasonPosters.Library;
 using Shoko.SeasonPosters.Planning;
 
 namespace Shoko.SeasonPosters.Jellyfin;
@@ -288,7 +289,7 @@ public sealed class JellyfinShowPosters(
             if (image is null)
                 return UploadResult.Failed;
 
-            if (!image.IsAvailable && !await images.DownloadImage(image).ConfigureAwait(false))
+            if (!image.IsAvailable && !await images.TryDownloadAsync(image, logger).ConfigureAwait(false))
                 return UploadResult.Failed;
 
             var stream = image.GetStream();

@@ -4,6 +4,7 @@ using Shoko.Abstractions.Metadata.Containers;
 using Shoko.Abstractions.Metadata.Enums;
 using Shoko.Abstractions.Metadata.Services;
 using Shoko.Abstractions.Metadata.Shoko;
+using Shoko.SeasonPosters.Library;
 using Shoko.SeasonPosters.Planning;
 
 namespace Shoko.SeasonPosters;
@@ -33,6 +34,7 @@ public sealed class LogoService(
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            ImageDownloads.StartRun();
             var changed = 0;
             var failed = 0;
             var kept = 0;
@@ -83,11 +85,8 @@ public sealed class LogoService(
         var image = images.GetImageByID(decision.ImageId!.Value);
         if (image is null)
             return false;
-        if (!image.IsAvailable && !await images.DownloadImage(image).ConfigureAwait(false))
-        {
-            logger.LogWarning("Season Posters could not download logo {ImageId} for series {SeriesId}.", image.ID, series.LocalID);
+        if (!image.IsAvailable && !await images.TryDownloadAsync(image, logger).ConfigureAwait(false))
             return false;
-        }
 
         images.SetPreferredImageForEntity(series, ImageEntityType.Logo, image);
         store.Record(state => state.AssignedLogos[series.LocalID] = image.ID);

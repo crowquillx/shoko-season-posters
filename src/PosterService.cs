@@ -70,12 +70,15 @@ public sealed class PosterService(
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            // Planning and setting posters take most of the time; the rest is quick unless many posters need downloading.
+            // Planning and downloading posters take most of the time; the rest is quick.
+            ImageDownloads.StartRun();
             var steps = new ProgressRange(progress);
             var plan = await ScanCoreAsync(cancellationToken, steps.Part(0, 60)).ConfigureAwait(false);
             var shows = showKeys is null ? plan.Shows : plan.Shows.Where(show => showKeys.Contains(show.Key)).ToArray();
             var decisions = shows.SelectMany(show => show.Series).Where(item => item.Action is DecisionAction.SetPreferred).ToArray();
-            var setting = steps.Part(60, 85);
+            var posters = decisions.Select(item => item.ImageId!.Value).Concat(ShowPosterIds(shows));
+            await images.DownloadAllAsync(posters, logger, steps.Part(60, 80), cancellationToken).ConfigureAwait(false);
+            var setting = steps.Part(80, 85);
             var changed = 0;
             var failed = 0;
             foreach (var decision in decisions)
@@ -321,23 +324,22 @@ public sealed class PosterService(
     {
         var available = new HashSet<Guid>();
         var failed = 0;
-        foreach (var imageId in shows.SelectMany(show => new[] { show.JellyfinPosterImageId, show.SpecialsPosterImageId }).OfType<Guid>().Distinct())
+        foreach (var imageId in ShowPosterIds(shows).Distinct())
         {
             cancellationToken.ThrowIfCancellationRequested();
             var image = images.GetImageByID(imageId);
-            if (image is not null && (image.IsAvailable || await images.DownloadImage(image).ConfigureAwait(false)))
-            {
+            if (image is not null && (image.IsAvailable || await images.TryDownloadAsync(image, logger).ConfigureAwait(false)))
                 available.Add(imageId);
-                continue;
-            }
-
-            logger.LogWarning("Season Posters could not download show poster {ImageId}.", imageId);
-            failed++;
+            else
+                failed++;
         }
 
         store.Update(state => (true, ShowPosterRecords.Update(state.ShowPosters, shows, available)));
         return failed;
     }
+
+    private static IEnumerable<Guid> ShowPosterIds(IEnumerable<ShowPlan> shows)
+        => shows.SelectMany(show => new[] { show.JellyfinPosterImageId, show.SpecialsPosterImageId }).OfType<Guid>();
 
     private async Task<bool> SetPreferredAsync(int seriesId, Guid imageId)
     {
@@ -350,11 +352,8 @@ public sealed class PosterService(
         }
 
         // Shokofin skips images that are not on disk, and would then fall back to a poster shared with other seasons.
-        if (!image.IsAvailable && !await images.DownloadImage(image).ConfigureAwait(false))
-        {
-            logger.LogWarning("Season Posters could not download image {ImageId} for series {SeriesId}.", imageId, seriesId);
+        if (!image.IsAvailable && !await images.TryDownloadAsync(image, logger).ConfigureAwait(false))
             return false;
-        }
 
         images.SetPreferredImageForEntity(series, ImageEntityType.Primary, image);
         store.Record(state => state.Assigned[seriesId] = imageId);
