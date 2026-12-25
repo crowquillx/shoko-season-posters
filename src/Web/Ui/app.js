@@ -1010,9 +1010,11 @@
         textContent: `${reasons[reason] ?? reason} (${count})`,
         selected: reason === selected,
       })),
-      lookalikeShows || selected === 'lookalike' ? make('option', { value: 'lookalike', textContent: `${extraFilters.lookalike} (${lookalikeShows} shows)`, selected: selected === 'lookalike' }) : null,
-      showReviews || selected === 'show-review' ? make('option', { value: 'show-review', textContent: `${extraFilters['show-review']} (${showReviews})`, selected: selected === 'show-review' }) : null,
-      changedShows || selected === 'changed' ? make('option', { value: 'changed', textContent: `${extraFilters.changed} (${changedShows} shows)`, selected: selected === 'changed' }) : null,
+      ...[
+        lookalikeShows || selected === 'lookalike' ? make('option', { value: 'lookalike', textContent: `${extraFilters.lookalike} (${lookalikeShows} shows)`, selected: selected === 'lookalike' }) : null,
+        showReviews || selected === 'show-review' ? make('option', { value: 'show-review', textContent: `${extraFilters['show-review']} (${showReviews})`, selected: selected === 'show-review' }) : null,
+        changedShows || selected === 'changed' ? make('option', { value: 'changed', textContent: `${extraFilters.changed} (${changedShows} shows)`, selected: selected === 'changed' }) : null,
+      ].filter(Boolean),
     );
   }
 
@@ -1188,9 +1190,9 @@
       make('h2', { textContent: 'Settings' }),
       make('p', { textContent: 'These apply to every show. Newer Shoko web UIs also show them under the plugin\'s cog in Plugin Management, and saving there scans again within a few minutes.' }),
       make('div', { className: 'settings-grid' }, ...rows),
-      settings.jellyfinApiKeySet
-        ? make('div', { className: 'setting check' }, make('label', { htmlFor: clearKey.id, textContent: 'Remove the stored Jellyfin API key' }), clearKey)
-        : null,
+      ...(settings.jellyfinApiKeySet
+        ? [make('div', { className: 'setting check' }, make('label', { htmlFor: clearKey.id, textContent: 'Remove the stored Jellyfin API key' }), clearKey)]
+        : []),
       make('div', { className: 'series-actions' }, save, close),
     );
     showSettings(true);
