@@ -282,7 +282,7 @@ public sealed class ImageDownloadsTests : IDisposable
         /// <summary>The most downloads each source had at once.</summary>
         public ConcurrentDictionary<MetadataSource, int> Most { get; } = new();
 
-        public static Guid Id(int number) => new(number, 0, 0, new byte[8]);
+        public static Guid Id(int number) => new(number, 1, 0, new byte[8]);
 
         public MetadataSource Source(Guid id) => _images[id].Source;
 
