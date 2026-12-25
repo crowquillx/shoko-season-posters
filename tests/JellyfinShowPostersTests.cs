@@ -126,6 +126,89 @@ public sealed class JellyfinShowPostersTests : IDisposable
     }
 
     [Fact]
+    public async Task PostersLeftUncheckedForManyBadItemsComeFirstInTheNextCheck()
+    {
+        Record(1500);
+        var bad = Enumerable.Range(0, 15).Select(batch => Id((batch * 100) + 42)).ToArray();
+        for (var batch = 0; batch < 15; batch++)
+            _jellyfin.Items[Id((batch * 100) + 60)].Tag = "replaced";
+        _jellyfin.Answer = request => request.Method == HttpMethod.Get && bad.Any(id => request.RequestUri!.Query.Contains(id, StringComparison.Ordinal))
+            ? new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            : null;
+
+        await _posters.ReconcileAsync(CancellationToken.None);
+        Assert.InRange(_jellyfin.Uploaded.Count, 5, 14);
+
+        await _posters.ReconcileAsync(CancellationToken.None);
+        await _posters.ReconcileAsync(CancellationToken.None);
+        Assert.Equal(15, _jellyfin.Uploaded.Distinct().Count());
+        Assert.Equal(1500, Recorded);
+    }
+
+    [Fact]
+    public async Task ManyBadItemsAtTheStartDoNotKeepTheOthersFromEverBeingChecked()
+    {
+        RecordWithBadItems(250, [.. Enumerable.Range(0, 10)]);
+        for (var item = 10; item < 250; item++)
+            _jellyfin.Items[Id(item)].Tag = "replaced";
+
+        for (var check = 0; check < 3; check++)
+            await _posters.ReconcileAsync(CancellationToken.None);
+
+        Assert.Equal(240, _jellyfin.Uploaded.Distinct().Count());
+        Assert.Equal(250, Recorded);
+    }
+
+    [Fact]
+    public async Task ACheckThatGotNoAnswerAtAllDoesNotStartTheNextOneInTheSamePlace()
+    {
+        // Every part the first check gets down to holds a bad item.
+        int[] bad = [0, 1, 2, 3, 4, 6, 12, 25, 50];
+        RecordWithBadItems(100, bad);
+        foreach (var item in Enumerable.Range(0, 100).Except(bad))
+            _jellyfin.Items[Id(item)].Tag = "replaced";
+
+        await _posters.ReconcileAsync(CancellationToken.None);
+        Assert.Empty(_jellyfin.Uploaded);
+
+        for (var check = 0; check < 3; check++)
+            await _posters.ReconcileAsync(CancellationToken.None);
+        Assert.Equal(91, _jellyfin.Uploaded.Distinct().Count());
+        Assert.Equal(100, Recorded);
+    }
+
+    [Fact]
+    public async Task ACheckThatIsInterruptedKeepsThePlaceToStartFrom()
+    {
+        RecordWithBadItems(250, [.. Enumerable.Range(0, 10)]);
+        await _posters.ReconcileAsync(CancellationToken.None);
+        var answer = _jellyfin.Answer;
+
+        _jellyfin.Answer = _ => new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        _jellyfin.Requests.Clear();
+        await _posters.ReconcileAsync(CancellationToken.None);
+        var interrupted = Assert.Single(_jellyfin.Requests);
+
+        _jellyfin.Answer = answer;
+        _jellyfin.Requests.Clear();
+        await _posters.ReconcileAsync(CancellationToken.None);
+
+        Assert.Equal(interrupted, _jellyfin.Requests.First());
+        Assert.DoesNotContain(Id(0), interrupted.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ABadItemInEachHalfOfTheFirstBatchDoesNotKeepOthersFromBeingChecked()
+    {
+        Record(200);
+        _jellyfin.Answer = request => request.RequestUri!.Query.Contains(Id(0), StringComparison.Ordinal) || request.RequestUri.Query.Contains(Id(99), StringComparison.Ordinal)
+            ? new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            : null;
+
+        Assert.Equal((0, 2), await _posters.ReconcileAsync(CancellationToken.None));
+    }
+
+    [Fact]
     public async Task ACheckDoesNotAskForEveryItemAloneWhenJellyfinCanReturnNone()
     {
         Record(1000);
@@ -133,7 +216,7 @@ public sealed class JellyfinShowPostersTests : IDisposable
 
         Assert.Equal((0, 1000), await _posters.ReconcileAsync(CancellationToken.None));
 
-        Assert.InRange(_jellyfin.Requests.Count, 10, 10 + (2 * JellyfinShowPosters.MostSplits));
+        Assert.InRange(_jellyfin.Requests.Count, 10, 10 + (2 * JellyfinShowPosters.MostSplitsUnanswered));
         Assert.Equal(1000, Recorded);
     }
 
@@ -338,6 +421,16 @@ public sealed class JellyfinShowPostersTests : IDisposable
 
             return (true, true);
         });
+
+    /// <summary>Records posters, some of which Jellyfin cannot return.</summary>
+    private void RecordWithBadItems(int count, int[] badItems)
+    {
+        Record(count);
+        var bad = badItems.Select(Id).ToArray();
+        _jellyfin.Answer = request => request.Method == HttpMethod.Get && bad.Any(id => request.RequestUri!.Query.Contains(id, StringComparison.Ordinal))
+            ? new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            : null;
+    }
 
     /// <summary>Puts shows in Jellyfin with two seasons and specials, except show 2, which has no specials.</summary>
     private ShowPlan[] Library(int count)

@@ -26,6 +26,18 @@ public sealed class JellyfinShowPosters(
     /// </summary>
     internal const int MostSplits = 50;
 
+    /// <summary>
+    /// The same while Jellyfin has yet to return anything. Narrowing down to one item takes seven, so after this many
+    /// Jellyfin itself is the trouble.
+    /// </summary>
+    internal const int MostSplitsUnanswered = 8;
+
+    /// <summary>
+    /// The first poster the last complete check left unchecked for want of splits. The next check starts there, so the same
+    /// posters do not miss out every time.
+    /// </summary>
+    private volatile string? _startAt;
+
     /// <summary>The upload record key of a show's specials season poster.</summary>
     internal static string SpecialsKey(string showKey) => $"{showKey}#specials";
 
@@ -164,8 +176,12 @@ public sealed class JellyfinShowPosters(
         var client = scope.ServiceProvider.GetRequiredService<JellyfinClient>();
         var uploaded = 0;
         var failed = 0;
+        var first = Math.Max(0, Array.FindIndex(uploads, pair => pair.Key == _startAt));
+        uploads = [.. uploads[first..], .. uploads[..first]];
         var left = uploads.Length;
         var splits = 0;
+        var answered = false;
+        string? skipped = null;
         var batches = new Stack<KeyValuePair<string, JellyfinUpload>[]>(uploads.Chunk(JellyfinClient.IdsPerRequest).Reverse());
         while (batches.TryPop(out var batch))
         {
@@ -185,7 +201,7 @@ public sealed class JellyfinShowPosters(
                 }
 
                 // One item Jellyfin cannot return fails the whole request, so narrow it down to that item.
-                if (batch.Length > 1 && splits < MostSplits)
+                if (batch.Length > 1 && splits < (answered ? MostSplits : MostSplitsUnanswered))
                 {
                     splits++;
                     batches.Push(batch[(batch.Length / 2)..]);
@@ -194,11 +210,14 @@ public sealed class JellyfinShowPosters(
                 }
 
                 logger.LogWarning(exception, "Season Posters could not check {Count} posters in Jellyfin, starting with item {ItemId}.", batch.Length, batch[0].Value.ItemId);
+                if (batch.Length > 1)
+                    skipped ??= batch[0].Key;
                 failed += batch.Length;
                 left -= batch.Length;
                 continue;
             }
 
+            answered = true;
             cancellationToken.ThrowIfCancellationRequested();
             ForgetMissing(batch, items);
             foreach (var (showKey, upload) in batch)
@@ -227,6 +246,8 @@ public sealed class JellyfinShowPosters(
             }
         }
 
+        // Not after a check that was interrupted, which says nothing about where to start.
+        _startAt = skipped;
         return (uploaded, failed);
     }
 

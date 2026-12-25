@@ -53,6 +53,12 @@ public sealed class FingerprintService
     /// </summary>
     internal TimeSpan StallTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// How long one image may take in all, with its retries. Without it, a server that sends a byte now and then could
+    /// hold up a scan for days.
+    /// </summary>
+    internal TimeSpan LongestDownload { get; init; } = TimeSpan.FromMinutes(10);
+
     private readonly IImageManager _images;
     private readonly IHttpClientFactory _http;
     private readonly ILogger<FingerprintService> _logger;
@@ -284,6 +290,7 @@ public sealed class FingerprintService
         var address = new Uri(url);
         var source = _sources.GetOrAdd(address.Host, _ => new ImageSource(_clock));
         var timeLimit = source.IsDoubtful ? RetryTimeout : DownloadTimeout;
+        var started = Stopwatch.GetTimestamp();
         for (var attempt = 1; ; attempt++)
         {
             if (!source.CanAsk)
@@ -299,7 +306,7 @@ public sealed class FingerprintService
                 using var response = await _http.CreateClient(HttpClientName).GetAsync(address, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
                 if (response.IsSuccessStatusCode)
                 {
-                    var data = await ReadBodyAsync(response.Content, timeout).ConfigureAwait(false);
+                    var data = await ReadBodyAsync(response.Content, timeout, started).ConfigureAwait(false);
                     source.Answered();
                     return (data, Failure.Permanent);
                 }
@@ -326,7 +333,7 @@ public sealed class FingerprintService
                 _logger.LogWarning("Season Posters gets no images from {Host}, so its posters go unchecked for lookalikes. Scans will ask it again in {Minutes} minutes.", address.Host, wait.TotalMinutes);
             if (!source.CanAsk)
                 return (null, Failure.SourceDown);
-            if (!tryAgain || attempt == DownloadAttempts)
+            if (!tryAgain || attempt == DownloadAttempts || Stopwatch.GetElapsedTime(started) >= LongestDownload)
                 return (null, Failure.Temporary);
 
             await Task.Delay(delay < LongestRetryDelay ? delay : LongestRetryDelay, _clock, cancellationToken).ConfigureAwait(false);
@@ -334,7 +341,7 @@ public sealed class FingerprintService
     }
 
     /// <summary>Reads an image for as long as it keeps arriving, or returns null when it is too large.</summary>
-    private async Task<byte[]?> ReadBodyAsync(HttpContent content, CancellationTokenSource timeout)
+    private async Task<byte[]?> ReadBodyAsync(HttpContent content, CancellationTokenSource timeout, long started)
     {
         if (content.Headers.ContentLength > MaxDownloadBytes)
             return null;
@@ -350,6 +357,9 @@ public sealed class FingerprintService
             {
                 if (body.Length + read > MaxDownloadBytes)
                     return null;
+
+                if (Stopwatch.GetElapsedTime(started) >= LongestDownload)
+                    throw new IOException("The image took too long to arrive.");
 
                 body.Write(buffer, 0, read);
                 timeout.CancelAfter(StallTimeout);
