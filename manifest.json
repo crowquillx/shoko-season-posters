@@ -15,6 +15,24 @@
   "is_meta": false,
   "releases": [
     {
+      "version": "0.2.16",
+      "tag": "v0.2.16",
+      "released_at": "2026-12-25T20:37:00.9468921Z",
+      "channel": "Stable",
+      "is_meta": false,
+      "dependencies": [],
+      "archives": [
+        {
+          "runtime": "any",
+          "abstraction": "6.0.0",
+          "url": "https://github.com/crowquillx/shoko-season-posters/releases/download/v0.2.16/Shoko.SeasonPosters-v0.2.16.zip",
+          "checksum": "sha256:2e4543a9087516bbcf2a6bc8532cb0d30803f315850bfa3af859567afdefb4a1",
+          "packed_size": 200127,
+          "unpacked_size": 545018
+        }
+      ]
+    },
+    {
       "version": "0.2.15",
       "tag": "v0.2.15",
       "released_at": "2026-12-25T16:52:50.4756983Z",
@@ -173,24 +191,6 @@
           "checksum": "sha256:82864b5dafa63c85c272b2864fb6afb5ada97cc5524f2f3de6fae1226fb581ca",
           "packed_size": 175768,
           "unpacked_size": 474512
-        }
-      ]
-    },
-    {
-      "version": "0.2.6",
-      "tag": "v0.2.6",
-      "released_at": "2026-12-24T23:34:55.8983826Z",
-      "channel": "Stable",
-      "is_meta": false,
-      "dependencies": [],
-      "archives": [
-        {
-          "runtime": "any",
-          "abstraction": "6.0.0",
-          "url": "https://github.com/crowquillx/shoko-season-posters/releases/download/v0.2.6/Shoko.SeasonPosters-v0.2.6.zip",
-          "checksum": "sha256:117ed9cef9d68f62e04a5e5bc60f3ecdb4471b2bc3b330b46d181a5ba2c7fb62",
-          "packed_size": 159409,
-          "unpacked_size": 424064
         }
       ]
     },
