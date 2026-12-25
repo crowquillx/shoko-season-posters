@@ -146,6 +146,40 @@ public sealed class JellyfinShowPostersTests : IDisposable
     }
 
     [Fact]
+    public async Task ManyBadItemsAtTheStartDoNotKeepTheOthersFromEverBeingChecked()
+    {
+        RecordWithBadItemsAtTheStart(10);
+        for (var item = 10; item < 250; item++)
+            _jellyfin.Items[Id(item)].Tag = "replaced";
+
+        for (var check = 0; check < 3; check++)
+            await _posters.ReconcileAsync(CancellationToken.None);
+
+        Assert.Equal(240, _jellyfin.Uploaded.Distinct().Count());
+        Assert.Equal(250, Recorded);
+    }
+
+    [Fact]
+    public async Task ACheckThatIsInterruptedKeepsThePlaceToStartFrom()
+    {
+        RecordWithBadItemsAtTheStart(10);
+        await _posters.ReconcileAsync(CancellationToken.None);
+        var answer = _jellyfin.Answer;
+
+        _jellyfin.Answer = _ => new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        _jellyfin.Requests.Clear();
+        await _posters.ReconcileAsync(CancellationToken.None);
+        var interrupted = Assert.Single(_jellyfin.Requests);
+
+        _jellyfin.Answer = answer;
+        _jellyfin.Requests.Clear();
+        await _posters.ReconcileAsync(CancellationToken.None);
+
+        Assert.Equal(interrupted, _jellyfin.Requests.First());
+        Assert.DoesNotContain(Id(0), interrupted.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task ABadItemInEachHalfOfTheFirstBatchDoesNotKeepOthersFromBeingChecked()
     {
         Record(200);
@@ -369,6 +403,16 @@ public sealed class JellyfinShowPostersTests : IDisposable
 
             return (true, true);
         });
+
+    /// <summary>Records 250 posters, of which Jellyfin cannot return the first ones.</summary>
+    private void RecordWithBadItemsAtTheStart(int count)
+    {
+        Record(250);
+        var bad = Enumerable.Range(0, count).Select(Id).ToArray();
+        _jellyfin.Answer = request => request.Method == HttpMethod.Get && bad.Any(id => request.RequestUri!.Query.Contains(id, StringComparison.Ordinal))
+            ? new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            : null;
+    }
 
     /// <summary>Puts shows in Jellyfin with two seasons and specials, except show 2, which has no specials.</summary>
     private ShowPlan[] Library(int count)

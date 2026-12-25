@@ -304,6 +304,20 @@ public sealed class StateStoreTests : IDisposable
     }
 
     [Fact]
+    public void ACorruptStateFileIsNamedInTheLogAndLeftAsItIs()
+    {
+        var path = Path.Combine(_directory, "state.json");
+        File.WriteAllText(path, "{ \"Pins\": ");
+        var log = new ErrorLog();
+        var store = new StateStore(path, log);
+
+        Assert.Throws<JsonException>(() => store.Read(state => state.Assigned.Count));
+
+        Assert.Equal(path, Assert.Single(log.Paths));
+        Assert.Equal("{ \"Pins\": ", File.ReadAllText(path));
+    }
+
+    [Fact]
     public void AStateFileFromAnOlderVersionIsReadAndAddedTo()
     {
         File.WriteAllText(StatePath, $$"""{ "Assigned": { "4": "{{Image(4)}}" } }""");

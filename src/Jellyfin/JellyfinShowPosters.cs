@@ -33,7 +33,7 @@ public sealed class JellyfinShowPosters(
     internal const int MostSplitsUnanswered = 8;
 
     /// <summary>
-    /// The first poster the last check left unchecked for want of splits. The next check starts there, so the same
+    /// The first poster the last complete check left unchecked for want of splits. The next check starts there, so the same
     /// posters do not miss out every time.
     /// </summary>
     private volatile string? _startAt;
@@ -177,11 +177,11 @@ public sealed class JellyfinShowPosters(
         var uploaded = 0;
         var failed = 0;
         var first = Math.Max(0, Array.FindIndex(uploads, pair => pair.Key == _startAt));
-        _startAt = null;
         uploads = [.. uploads[first..], .. uploads[..first]];
         var left = uploads.Length;
         var splits = 0;
         var answered = false;
+        string? skipped = null;
         var batches = new Stack<KeyValuePair<string, JellyfinUpload>[]>(uploads.Chunk(JellyfinClient.IdsPerRequest).Reverse());
         while (batches.TryPop(out var batch))
         {
@@ -210,8 +210,8 @@ public sealed class JellyfinShowPosters(
                 }
 
                 logger.LogWarning(exception, "Season Posters could not check {Count} posters in Jellyfin, starting with item {ItemId}.", batch.Length, batch[0].Value.ItemId);
-                if (batch.Length > 1 && answered)
-                    _startAt ??= batch[0].Key;
+                if (batch.Length > 1)
+                    skipped ??= batch[0].Key;
                 failed += batch.Length;
                 left -= batch.Length;
                 continue;
@@ -246,6 +246,9 @@ public sealed class JellyfinShowPosters(
             }
         }
 
+        // A check that was interrupted, or that Jellyfin only answered with errors, says nothing about where to start.
+        if (answered)
+            _startAt = skipped;
         return (uploaded, failed);
     }
 

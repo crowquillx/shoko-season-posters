@@ -261,7 +261,7 @@ public sealed class StateStore
             return new PluginState();
 
         var text = ReadFile(_path, File.ReadAllText);
-        var state = JsonSerializer.Deserialize<PluginState>(text, Options) ?? new PluginState();
+        var state = ReadFile(_path, _ => JsonSerializer.Deserialize<PluginState>(text, Options)) ?? new PluginState();
         var saved = SavedFile.Of(_path, text);
         var recent = ReadRecent(saved);
         foreach (var added in recent)
@@ -287,7 +287,7 @@ public sealed class StateStore
         {
             return read(path);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
         {
             _logger.LogError(exception, "Season Posters could not read {Path}, and does nothing until it can.", path);
             throw;
