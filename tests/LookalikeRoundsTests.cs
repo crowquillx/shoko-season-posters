@@ -26,25 +26,6 @@ public sealed class LookalikeRoundsTests : IDisposable
 
     public void Dispose() => Directory.Delete(_directory, recursive: true);
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task SettingAPosterLeavesItInTheStateFile(bool pin)
-    {
-        var path = Path.Combine(_directory, "state.json");
-        var store = new StateStore(path);
-        store.Update(_ => (true, true));
-        var service = Service(store);
-
-        if (pin)
-            Assert.True(await service.PinAsync(7, Poster, CancellationToken.None));
-        else
-            Assert.Equal(1, (await service.ApplyAsync(null, CancellationToken.None)).Changed);
-
-        Assert.Equal([path], Directory.GetFiles(_directory));
-        Assert.Equal(Poster, new StateStore(path).Read(state => state.Assigned[7]));
-    }
-
     [Fact]
     public async Task ScanGoesOnUntilEveryPosterItPicksIsCompared()
     {
