@@ -102,7 +102,7 @@ TMDB often holds one artwork many times over: in each language, textless, or cro
 - **Avoid same image only:** only posters that look the same are kept apart, so a textless version counts as different.
 - **Off:** only the image itself counts, as before.
 
-A poster Shoko has not downloaded is compared using a small thumbnail from its source, so checking never downloads it into Shoko. The copies are kept in `fingerprints.json` in the plugin's data folder, which can be deleted at any time. The first scan checks thousands of posters and can take a few minutes; later scans only check new ones. The comparison uses the Magick.NET library that Shoko ships. If it can't be loaded, the plugin logs a warning and only avoids the same image.
+A poster Shoko has not downloaded is compared using a small thumbnail from its source, so checking never downloads it into Shoko. The copies are kept in `fingerprints.json` in the plugin's data folder, which can be deleted at any time. The first scan checks thousands of posters and can take a few minutes; later scans only check new ones. The review page shows the plan while that first scan is still checking, with a note that picks may change. Choosing, applying and settings are off until it is done, and the page then marks what changed. The comparison uses the Magick.NET library that Shoko ships. If it can't be loaded, the plugin logs a warning and only avoids the same image.
 
 ### Logos
 

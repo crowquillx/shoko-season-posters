@@ -21,6 +21,7 @@
   const extraFilters = {
     'lookalike': 'Looks like another poster in its show',
     'show-review': 'Show poster needs review',
+    'changed': 'Changed by the lookalike check',
   };
   const kinds = { TmdbSeason: 'TMDB season', TmdbMovie: 'TMDB movie', TmdbShow: 'TMDB show', TmdbSpecials: 'TMDB specials', AniDb: 'AniDB', Other: 'Other' };
   const splitPolicies = { '': 'Default', AniDbPoster: 'AniDB poster', NextTmdbPoster: 'Next TMDB poster', LeaveForManualChoice: 'Leave for me' };
@@ -31,6 +32,7 @@
   const el = {
     summary: document.getElementById('summary'),
     retry: document.getElementById('retry'),
+    check: document.getElementById('check'),
     shows: document.getElementById('shows'),
     flagged: document.getElementById('flagged-only'),
     search: document.getElementById('search'),
@@ -44,6 +46,14 @@
   const pageSize = 25;
   let plan = null;
   let visibleCount = pageSize;
+  // Whether the plan shown is unfinished: 'running' while the server checks it for lookalikes, 'stopped' when that
+  // failed or cannot be followed, and null once it is final. Nothing can be changed until then.
+  let check = null;
+  let following = 0;
+  // Each listed show's plan and its section, by key, and each poster chooser by its panel.
+  const listed = new Map();
+  const chooserOf = new WeakMap();
+  let keptChoosers = new Map();
 
   function apiKey() {
     try {
@@ -63,7 +73,7 @@
       signal: options.signal,
     });
     if (response.status === 401 || response.status === 403) {
-      throw new Error('Open this page from Shoko while signed in as an administrator.');
+      throw Object.assign(new Error('Open this page from Shoko while signed in as an administrator.'), { denied: true });
     }
     if (!response.ok) throw Object.assign(new Error((await response.text()) || `Request failed (${response.status}).`), { status: response.status });
     return response.status === 204 ? null : response.json();
@@ -218,6 +228,17 @@
     return item.likeness === 'SameImage' ? `Looks the same as ${item.usedBy}` : `Same artwork as ${item.usedBy}`;
   }
 
+  /** Marks a control that changes something, which stays off until the plan is final. */
+  function changes(node) {
+    node.dataset.changes = '';
+    node.disabled = check !== null;
+    return node;
+  }
+
+  function changedBadge(changed) {
+    return changed ? [make('span', { className: 'badge similar', textContent: extraFilters.changed })] : [];
+  }
+
   function lookalikeBadges(items) {
     return (items ?? []).map((item) => make('span', {
       className: `badge ${item.likeness === 'SameImage' ? 'review' : 'similar'}`,
@@ -228,6 +249,7 @@
   async function run(work, message) {
     const buttons = document.querySelectorAll('button, select');
     buttons.forEach((node) => { node.disabled = true; });
+    const release = () => buttons.forEach((node) => { node.disabled = check !== null && 'changes' in node.dataset; });
     el.summary.textContent = message;
     el.summary.classList.remove('error');
     try {
@@ -235,23 +257,176 @@
     } catch (error) {
       el.summary.textContent = error.message;
       el.summary.classList.add('error');
-      buttons.forEach((node) => { node.disabled = false; });
+      release();
       return false;
     }
-    buttons.forEach((node) => { node.disabled = false; });
+    release();
     return true;
   }
 
-  /** Shows the latest plan, or the one a new scan makes. After a failure, Retry loads the plan without a new scan. */
+  /**
+   * Shows the latest plan, or the one a new scan makes. After a failure, Retry loads the plan without a new scan. The
+   * first plan after a server start may come unfinished, and is then replaced once the server is done with it.
+   */
   async function reload(scan = false) {
+    following += 1;
+    let next;
     try {
-      plan = await (scan ? call('/scan', { method: 'POST' }) : call('/plan'));
+      next = await (scan ? call('/scan', { method: 'POST' }) : call('/plan?early=true'));
     } catch (error) {
-      el.retry.hidden = false;
+      if (check) stopCheck(error.message);
+      else el.retry.hidden = false;
       throw error;
     }
     el.retry.hidden = true;
-    render();
+    showPlan(next);
+    if (check) follow();
+  }
+
+  /** Sets what the bar above the list says, and turns the controls that change something on or off with it. */
+  function setCheck(state, text, buttonText, onClick) {
+    if (state !== check) {
+      check = state;
+      document.querySelectorAll('[data-changes]').forEach((node) => { node.disabled = check !== null; });
+    }
+    el.check.hidden = !text;
+    // Set only when it differs, so a screen reader does not read it out again.
+    const label = el.check.querySelector('span');
+    if (label.textContent !== (text ?? '')) label.textContent = text ?? '';
+    const button = el.check.querySelector('button');
+    button.hidden = !buttonText;
+    button.disabled = false;
+    button.textContent = buttonText ?? '';
+    button.onclick = onClick ?? null;
+  }
+
+  const showChecking = (prefix = '') => setCheck('running', `${prefix}Still checking these posters for lookalikes, which can take a few minutes. Some may change. You can look around now. Choosing, applying and settings come back when the check is done.`);
+
+  function stopCheck(reason) {
+    setCheck('stopped', `The lookalike check is not finished: ${reason.replace(/\.?$/, '.')} These posters may still change, so nothing can be chosen or applied yet.`, 'Retry', () => run(() => reload(), 'Loading…'));
+  }
+
+  /** Shows a plan. One that replaces an unfinished one keeps the reader's place, and marks what the check changed. */
+  function showPlan(next) {
+    const wasUnfinished = plan?.checking;
+    const restorePlace = wasUnfinished ? keepPlace() : null;
+    const changed = plan && !next.checking ? markChanged(plan, next) : 0;
+    plan = next;
+    if (next.checking) {
+      showChecking();
+    } else if (wasUnfinished) {
+      const result = changed ? `${changed} ${changed === 1 ? 'poster' : 'posters'} changed. To see them all, untick "Needs review only" and pick "${extraFilters.changed}" in the reason menu.` : 'No posters changed.';
+      setCheck(null, `Lookalike check done. ${result}`, 'Dismiss', () => setCheck(null));
+    }
+    render(wasUnfinished);
+    restorePlace?.();
+  }
+
+  /**
+   * Marks the posters that differ from the unfinished plan and returns how many do. Later plans keep the mark until
+   * the poster is applied, chosen or changed again.
+   */
+  function markChanged(before, after) {
+    const earlier = new Map(before.shows.map((show) => [show.key, show]));
+    let count = 0;
+    const mark = (was, is, idOf, pending) => {
+      const changed = before.checking ? Boolean(was) && idOf(was) !== idOf(is) : Boolean(was?.changed) && pending && idOf(was) === idOf(is);
+      count += changed ? 1 : 0;
+      // Left out of a show that did not change, so it still equals the one it replaces.
+      return changed || undefined;
+    };
+    for (const show of after.shows) {
+      const was = earlier.get(show.key);
+      if (!was) continue;
+      show.showPosterChanged = mark({ ...was, changed: was.showPosterChanged }, show, (item) => item.jellyfinPosterImageId, show.showPosterPending);
+      show.specialsPosterChanged = mark({ ...was, changed: was.specialsPosterChanged }, show, (item) => item.specialsPosterImageId, show.specialsPosterPending);
+      // A show only Silo sees repeats the entries of other shows.
+      if (show.isSiloOnly) continue;
+      for (const series of show.series) {
+        series.changed = mark(was.series.find((item) => item.seriesId === series.seriesId), series, (item) => item.imageId, series.action === 'SetPreferred');
+      }
+    }
+    return count;
+  }
+
+  const isChanged = (show) => Boolean(show.showPosterChanged || show.specialsPosterChanged || show.series.some((series) => series.changed));
+
+  /**
+   * Waits for the server to finish the plan shown, then shows the finished one. A lost connection or a server restart
+   * is waited out for a while; a new server takes the check up again when asked about it.
+   */
+  async function follow() {
+    following += 1;
+    const mine = following;
+    const pause = (time) => new Promise((resolve) => { setTimeout(resolve, time); });
+    let failingSince = null;
+    while (mine === following) {
+      try {
+        const state = await call(failingSince === null ? '/plan/check' : '/plan/check?now=true', { signal: AbortSignal.timeout(45000) });
+        if (mine !== following) return;
+        if (state.failed) {
+          stopCheck('it failed. Shoko\'s log says why.');
+          return;
+        }
+        if (!state.checking) {
+          const next = await call('/plan?early=true', { signal: AbortSignal.timeout(120000) });
+          if (mine !== following) return;
+          if (!next.checking) {
+            showPlan(next);
+            return;
+          }
+        }
+        failingSince = null;
+        showChecking();
+        await pause(1000);
+      } catch (error) {
+        if (mine !== following) return;
+        failingSince ??= performance.now();
+        if (error.denied || performance.now() - failingSince > 120000) {
+          stopCheck(error.denied ? error.message : 'Shoko does not answer.');
+          return;
+        }
+        showChecking('Shoko does not answer, trying again. ');
+        await pause(3000);
+      }
+    }
+  }
+
+  /**
+   * Notes what is in view, and returns a function that puts it back there after the list has changed: an open chooser
+   * if there is one, or else the first item that starts in view.
+   */
+  function keepPlace() {
+    const top = (node) => node.getBoundingClientRect().top;
+    const inView = [...el.shows.querySelectorAll('[data-place]')].filter((node) => {
+      const box = node.getBoundingClientRect();
+      return box.height > 0 && box.bottom > 0 && box.top < innerHeight;
+    });
+    const rank = (node) => (node.classList.contains('chooser') ? 0 : top(node) >= 0 ? 1 : 2);
+    const places = inView.sort((a, b) => rank(a) - rank(b) || Math.abs(top(a)) - Math.abs(top(b))).map((node) => [node.dataset.place, top(node)]);
+    // At the very top the reader has not started on the list, unless a chooser is open.
+    const stay = scrollY === 0 && !el.shows.querySelector('.chooser:not([hidden])');
+    const focused = document.activeElement;
+    const focusedShow = focused?.closest('.show')?.dataset.place;
+    return () => {
+      if (focused?.isConnected) {
+        if (document.activeElement !== focused) focused.focus({ preventScroll: true });
+      } else if (focusedShow) {
+        focusShow(listed.get(focusedShow)?.node);
+      }
+      if (stay) return;
+      const now = new Map([...el.shows.querySelectorAll('[data-place]')].map((node) => [node.dataset.place, node]));
+      const kept = places.find(([place]) => now.has(place));
+      if (kept) scrollBy(0, top(now.get(kept[0])) - kept[1]);
+    };
+  }
+
+  // Focuses the heading, not the first button, so a second Enter does nothing.
+  function focusShow(node) {
+    const heading = node?.querySelector('h2');
+    if (!heading) return;
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
   }
 
   /** Reloads after a change that is already kept, so a failure here must not read as if the change failed. */
@@ -320,6 +495,7 @@
       control.append(make('option', { value: optionValue, textContent: label, selected: optionValue === value }));
     }
     control.addEventListener('change', () => onChange(control.value));
+    changes(control);
     return make('label', {}, labelText, control);
   }
 
@@ -332,7 +508,7 @@
       body.append('file', file);
       act(() => call(path, { method: 'POST', body }), 'Uploading…');
     });
-    const button = make('button', { type: 'button', textContent: 'Upload your own' });
+    const button = changes(make('button', { type: 'button', textContent: 'Upload your own' }));
     button.addEventListener('click', () => input.click());
     return [button, input];
   }
@@ -344,7 +520,7 @@
     const title = make('h3');
     const details = make('p');
     const notes = make('div', { className: 'badges' });
-    const use = make('button', { type: 'button', className: 'primary', textContent: 'Use this poster' });
+    const use = changes(make('button', { type: 'button', className: 'primary', textContent: 'Use this poster' }));
     const previous = make('button', { type: 'button', textContent: '‹ Previous', title: 'Left arrow' });
     const next = make('button', { type: 'button', textContent: 'Next ›', title: 'Right arrow' });
     const close = make('button', { type: 'button', textContent: 'Close', title: 'Escape' });
@@ -366,7 +542,7 @@
       picture.src = imageUrl(poster.imageId, poster.remotePreviewUrl, true);
       title.textContent = options.title ?? 'Poster';
       details.textContent = [describe(poster), poster.rating ? `rated ${poster.rating.toFixed(1)}` : null].filter(Boolean).join(' · ');
-      const inUse = poster.imageId === options.selectedId;
+      const inUse = poster.imageId === options.selectedId?.();
       notes.replaceChildren(
         ...(inUse ? [make('span', { className: 'badge', textContent: 'In use' })] : []),
         ...lookalikeBadges(options.lookalikes?.(poster.imageId)),
@@ -409,7 +585,11 @@
         options = { ...opts, returnFocus: document.activeElement };
         overlay.hidden = false;
         show();
-        (use.hidden ? close : use).focus();
+        (use.hidden || use.disabled ? close : use).focus();
+      },
+      /** Draws the notes again after the plan or the lookalikes changed. */
+      refresh() {
+        if (!overlay.hidden) show();
       },
     };
   })();
@@ -419,7 +599,17 @@
    * thousands, and asks the server which posters in the show each one looks like.
    */
   function chooser({ label, count, plannedId, showKey, seriesId, specials = false, title, choose }) {
+    const place = `${showKey}/${specials ? 'specials' : seriesId ?? 'show'}/chooser`;
+    const kept = keptChoosers.get(place);
+    if (kept) {
+      kept.replan(plannedId);
+      return kept;
+    }
+    let selectedId = plannedId;
+    let drawAgain = null;
+    let compare = null;
     const panel = make('div', { className: 'chooser', hidden: true });
+    panel.dataset.place = place;
     const toggle = make('button', { type: 'button', textContent: `${label} (${count})`, ariaExpanded: 'false' });
     let built = false;
     let loading = null;
@@ -451,20 +641,22 @@
         built = true;
         toggle.textContent = `${label} (${found.posters.length})`;
         panel.replaceChildren();
-        if (found.imageId !== plannedId) {
+        // An unfinished plan is about to be replaced anyway.
+        if (found.imageId !== plannedId && !check) {
           panel.append(refreshNotice('The plan has changed since this list was loaded.'));
         }
-        build(found.posters, found.imageId);
+        selectedId = found.imageId;
+        build(found.posters);
       } catch (error) {
         if (request.signal.aborted) return;
         panel.replaceChildren(error.status === 404 ? refreshNotice(error.message) : notice(`Could not load the posters: ${error.message}`, 'Retry', load));
       }
     }
 
-    function build(posters, selectedId) {
+    function build(posters) {
       const filters = { language: '', kind: '' };
       let lookalikes = null;
-      const status = make('p', { className: 'chooser-status', textContent: 'Checking which posters look like ones already in this show…' });
+      const status = make('p', { className: 'chooser-status' });
       const grid = make('div', { className: 'choices' });
 
       const languages = [...new Set(posters.map(languageLabel))].sort((a, b) => (a === 'textless' ? -1 : b === 'textless' ? 1 : a.localeCompare(b)));
@@ -505,7 +697,7 @@
             poster.imageId === selectedId ? make('span', { className: 'tag', textContent: 'In use' }) : null,
             similar.length ? make('span', { className: 'tag warn', textContent: similar.map(lookalikeText).join('; ') }) : null,
           );
-          tile.addEventListener('click', () => viewer.open(shown, position, { title, selectedId, choose, lookalikes: lookalikesOf }));
+          tile.addEventListener('click', () => viewer.open(shown, position, { title, selectedId: () => selectedId, choose, lookalikes: lookalikesOf }));
           return tile;
         }));
         if (shown.length === 0) grid.append(make('p', { textContent: 'No posters match these filters.' }));
@@ -518,20 +710,50 @@
         grid,
       ].filter(Boolean));
       draw();
+      drawAgain = draw;
 
-      call('/lookalikes', { method: 'POST', json: { showKey, seriesId, specials, imageIds: posters.map((poster) => poster.imageId) } })
-        .then((result) => {
-          lookalikes = result.images;
-          const count = Object.values(lookalikes).filter((items) => items.length > 0).length;
-          status.textContent = count ? `${count} of these look like a poster already in this show.` : 'None of these look like a poster already in this show.';
-          draw();
-        })
-        .catch((error) => {
-          status.textContent = `Could not check for lookalikes: ${error.message}`;
-        });
+      compare = () => {
+        // The server compares with the finished plan, so it would only answer then.
+        if (check) {
+          status.textContent = 'Which of these look like a poster already in this show is not known until the lookalike check is done.';
+          return;
+        }
+        status.textContent = 'Checking which posters look like ones already in this show…';
+        call('/lookalikes', { method: 'POST', json: { showKey, seriesId, specials, imageIds: posters.map((poster) => poster.imageId) } })
+          .then((result) => {
+            lookalikes = result.images;
+            const count = Object.values(lookalikes).filter((items) => items.length > 0).length;
+            status.textContent = count ? `${count} of these look like a poster already in this show.` : 'None of these look like a poster already in this show.';
+            draw();
+            viewer.refresh();
+          })
+          .catch((error) => {
+            status.textContent = `Could not check for lookalikes: ${error.message}`;
+          });
+      };
+      compare();
     }
 
-    return { toggle, panel };
+    const self = {
+      toggle,
+      panel,
+      place,
+      /** Moves on to a newer plan's poster, keeping the list and its filters. */
+      replan(newId) {
+        plannedId = newId;
+        if (!built) {
+          loading?.abort();
+          load();
+          return;
+        }
+        selectedId = newId;
+        drawAgain();
+      },
+      /** Finds the lookalikes that could not be found before the plan was final. */
+      compare: () => compare?.(),
+    };
+    chooserOf.set(panel, self);
+    return self;
   }
 
   function previewCard(imageId, poster, label, note, { big = false, lookalike = false } = {}) {
@@ -593,7 +815,7 @@
     if (show.showPosterNeedsReview) badges.append(make('span', { className: 'badge review', textContent: 'Needs review' }));
     if (show.showPosterPinned) badges.append(make('span', { className: 'badge locked', textContent: 'Locked', title: 'Your choice. It stays whatever the settings say until you unlock it.' }));
     if (show.showPosterPending) badges.append(make('span', { className: 'badge', textContent: 'Change pending' }));
-    badges.append(...lookalikeBadges(show.showPosterLooksLike));
+    badges.append(...lookalikeBadges(show.showPosterLooksLike), ...changedBadge(show.showPosterChanged));
 
     const actions = make('div', { className: 'series-actions' });
     const picker = show.showPosterAlternativeCount > 0
@@ -610,7 +832,7 @@
     if (picker) actions.append(picker.toggle);
     actions.append(...uploadButton(`/shows/${encodeURIComponent(show.key)}/poster/upload`));
     if (show.showPosterPinned) {
-      const auto = make('button', { type: 'button', textContent: 'Unlock', title: 'Return to automatic: the plugin chooses again' });
+      const auto = changes(make('button', { type: 'button', textContent: 'Unlock', title: 'Return to automatic: the plugin chooses again' }));
       auto.addEventListener('click', () => act(() => call(`/shows/${encodeURIComponent(show.key)}/poster`, { method: 'DELETE' }), 'Saving…'));
       actions.append(auto);
     }
@@ -635,7 +857,7 @@
     const badges = make('div', { className: 'badges' });
     if (show.specialsPosterPinned) badges.append(make('span', { className: 'badge locked', textContent: 'Locked', title: 'Your choice. It stays whatever the settings say until you unlock it.' }));
     if (show.specialsPosterPending) badges.append(make('span', { className: 'badge', textContent: 'Change pending' }));
-    badges.append(...lookalikeBadges(show.specialsPosterLooksLike));
+    badges.append(...lookalikeBadges(show.specialsPosterLooksLike), ...changedBadge(show.specialsPosterChanged));
 
     const path = `/shows/${encodeURIComponent(show.key)}/specials-poster`;
     const actions = make('div', { className: 'series-actions' });
@@ -654,7 +876,7 @@
     if (picker) actions.append(picker.toggle);
     actions.append(...uploadButton(`${path}/upload`));
     if (show.specialsPosterPinned) {
-      const auto = make('button', { type: 'button', textContent: 'Unlock', title: 'Return to automatic: the plugin chooses again' });
+      const auto = changes(make('button', { type: 'button', textContent: 'Unlock', title: 'Return to automatic: the plugin chooses again' }));
       auto.addEventListener('click', () => act(() => call(path, { method: 'DELETE' }), 'Saving…'));
       actions.append(auto);
     }
@@ -685,7 +907,7 @@
     if (series.isMovieType) badges.append(make('span', { className: 'badge', textContent: 'Movie' }));
     if (series.kind) badges.append(make('span', { className: 'badge', textContent: kinds[series.kind] ?? series.kind }));
     if (series.action === 'SetPreferred') badges.append(make('span', { className: 'badge', textContent: 'Change pending' }));
-    badges.append(...lookalikeBadges(series.looksLike));
+    badges.append(...lookalikeBadges(series.looksLike), ...changedBadge(series.changed));
 
     const actions = make('div', { className: 'series-actions' });
     const picker = chooser({
@@ -699,7 +921,7 @@
     });
     actions.append(picker.toggle);
     if (series.needsReview && series.imageId) {
-      const keep = make('button', { type: 'button', textContent: 'Keep this poster' });
+      const keep = changes(make('button', { type: 'button', textContent: 'Keep this poster' }));
       keep.addEventListener('click', () => act(
         () => call(`/series/${series.seriesId}/pin`, { method: 'PUT', json: { imageId: series.imageId } }),
         'Saving…',
@@ -707,9 +929,9 @@
       actions.append(keep);
     }
     if (series.reason === 'Pinned' || series.reason === 'SetOutsidePlugin') {
-      const auto = make('button', series.reason === 'Pinned'
+      const auto = changes(make('button', series.reason === 'Pinned'
         ? { type: 'button', textContent: 'Unlock', title: 'Return to automatic: the plugin chooses again' }
-        : { type: 'button', textContent: 'Let the plugin choose', title: 'Hand this poster, set outside the plugin, over to automatic' });
+        : { type: 'button', textContent: 'Let the plugin choose', title: 'Hand this poster, set outside the plugin, over to automatic' }));
       auto.addEventListener('click', () => act(() => call(`/series/${series.seriesId}/pin`, { method: 'DELETE' }), 'Saving…'));
       actions.append(auto);
     }
@@ -718,12 +940,14 @@
     const reasonText = series.reason === 'NoTmdbPosters' || series.reason === 'LooksLikeAnotherPoster'
       ? `${series.match}. ${reasons[series.reason]}.`
       : `${series.match}.`;
-    return make(
+    const entry = make(
       'article',
       { className: 'series' },
       poster,
       make('div', {}, make('h3', { textContent: series.title }), make('p', { textContent: reasonText }), badges, actions, picker.panel),
     );
+    entry.dataset.place = `${show.key}/${series.seriesId}`;
+    return entry;
   }
 
   function saveShow(show, changes) {
@@ -745,10 +969,10 @@
         ? select('Specials poster', specialsModes, show.specialsMode, (value) => act(() => saveShow(show, { specialsMode: value }), 'Saving…'))
         : null,
     );
-    const applyButton = make('button', { type: 'button', textContent: 'Apply this show' });
+    const applyButton = changes(make('button', { type: 'button', textContent: 'Apply this show' }));
     applyButton.addEventListener('click', () => apply([show.key], 'Applying…'));
 
-    return make(
+    const section = make(
       'section',
       { className: 'show' },
       make(
@@ -766,6 +990,9 @@
       renderSpecialsPoster(show),
       ...(show.isSiloOnly ? [] : show.series.map((series) => renderSeries(show, series))),
     );
+    section.dataset.place = show.key;
+    listed.set(show.key, { show, node: section });
+    return section;
   }
 
   function updateReasonFilter(allSeries) {
@@ -773,7 +1000,10 @@
     for (const series of allSeries) counts.set(series.reason, (counts.get(series.reason) ?? 0) + 1);
     const lookalikeShows = plan.shows.filter(hasLookalike).length;
     const showReviews = plan.shows.filter((show) => show.showPosterNeedsReview).length;
+    const changedShows = plan.shows.filter(isChanged).length;
     const selected = el.reason.value;
+    // A reason that is filtered on stays in the menu when a newer plan has none of it.
+    if (selected && !(selected in extraFilters) && !counts.has(selected)) counts.set(selected, 0);
     el.reason.replaceChildren(
       make('option', { value: '', textContent: 'Any reason' }),
       ...[...counts].sort((a, b) => b[1] - a[1]).map(([reason, count]) => make('option', {
@@ -781,8 +1011,9 @@
         textContent: `${reasons[reason] ?? reason} (${count})`,
         selected: reason === selected,
       })),
-      lookalikeShows ? make('option', { value: 'lookalike', textContent: `${extraFilters.lookalike} (${lookalikeShows} shows)`, selected: selected === 'lookalike' }) : null,
-      showReviews ? make('option', { value: 'show-review', textContent: `${extraFilters['show-review']} (${showReviews})`, selected: selected === 'show-review' }) : null,
+      lookalikeShows || selected === 'lookalike' ? make('option', { value: 'lookalike', textContent: `${extraFilters.lookalike} (${lookalikeShows} shows)`, selected: selected === 'lookalike' }) : null,
+      showReviews || selected === 'show-review' ? make('option', { value: 'show-review', textContent: `${extraFilters['show-review']} (${showReviews})`, selected: selected === 'show-review' }) : null,
+      changedShows || selected === 'changed' ? make('option', { value: 'changed', textContent: `${extraFilters.changed} (${changedShows} shows)`, selected: selected === 'changed' }) : null,
     );
   }
 
@@ -792,7 +1023,11 @@
       || show.series.some((series) => series.looksLike.length > 0);
   }
 
-  function render() {
+  /**
+   * Lists the shows that match the filters. To replace an unfinished plan, `keep` leaves the sections of
+   * shows that did not change, keeps open choosers open, and lists every show that was listed and still matches.
+   */
+  function render(keep = false) {
     const query = el.search.value.trim().toLowerCase();
     const flaggedOnly = el.flagged.checked;
     const reason = el.reason.value;
@@ -803,9 +1038,14 @@
       if (!reason) return true;
       if (reason === 'lookalike') return hasLookalike(show);
       if (reason === 'show-review') return show.showPosterNeedsReview;
+      if (reason === 'changed') return isChanged(show);
       return show.series.some((series) => series.reason === reason);
     };
-    const shows = plan.shows.filter((show) => (!flaggedOnly || show.needsReview) && hasReason(show) && matches(show));
+    const before = new Map(keep ? listed : []);
+    const open = keep ? [...el.shows.querySelectorAll('.chooser:not([hidden])')].map((panel) => chooserOf.get(panel)) : [];
+    const inUse = new Set(open.map((item) => item.panel.closest('.show').dataset.place));
+    const shows = plan.shows.filter((show) => inUse.has(show.key) || ((!flaggedOnly || show.needsReview) && hasReason(show) && matches(show)));
+    if (keep) visibleCount = Math.max(visibleCount, shows.findLastIndex((show) => before.has(show.key)) + 1);
     const allSeries = plan.shows.flatMap((show) => show.series);
     const flagged = plan.shows.filter((show) => show.showPosterNeedsReview).length + allSeries.filter((series) => series.needsReview).length;
     const pending = allSeries.filter((series) => series.action === 'SetPreferred').length + plan.shows.filter((show) => show.showPosterPending).length + plan.shows.filter((show) => show.specialsPosterPending).length;
@@ -815,7 +1055,19 @@
       el.summary.classList.remove('error');
     };
     showCount();
-    el.shows.replaceChildren(...shows.slice(0, visibleCount).map(renderShow));
+    listed.clear();
+    keptChoosers = new Map(open.map((item) => [item.place, item]));
+    place(shows.slice(0, visibleCount).map((show) => {
+      const old = before.get(show.key);
+      if (!old || JSON.stringify(old.show) !== JSON.stringify(show)) return renderShow(show);
+      listed.set(show.key, old);
+      return old.node;
+    }));
+    keptChoosers.clear();
+    if (keep && !check) {
+      el.shows.querySelectorAll('.chooser').forEach((panel) => chooserOf.get(panel).compare());
+      viewer.refresh();
+    }
     if (shows.length <= visibleCount) return;
 
     const more = make('button', { type: 'button', className: 'more' });
@@ -832,13 +1084,22 @@
       else more.remove();
       showCount();
       if (hadFocus) {
-        // Continue from the first new show. Its heading, not its first button, so a second Enter does nothing.
-        const heading = added[0].querySelector('h2');
-        heading.tabIndex = -1;
-        heading.focus({ preventScroll: true });
+        // Continue from the first new show.
+        focusShow(added[0]);
       }
     });
     el.shows.append(more);
+  }
+
+  /** Lists these sections, without taking out ones already there, since that loses focus and side-scrolling. */
+  function place(sections) {
+    const wanted = new Set(sections);
+    for (const node of [...el.shows.children]) if (!wanted.has(node)) node.remove();
+    let at = el.shows.firstChild;
+    for (const section of sections) {
+      if (section === at) at = at.nextSibling;
+      else el.shows.insertBefore(section, at);
+    }
   }
 
   const settingFields = [
@@ -964,5 +1225,5 @@
     () => apply(null, 'Applying every pending change… this can take several minutes.'),
   );
 
-  run(() => reload(), 'Loading… the first load checks posters for lookalikes, which can take a few minutes.');
+  run(() => reload(), 'Loading…');
 })();
