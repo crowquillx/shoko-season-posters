@@ -166,6 +166,22 @@ public sealed class FingerprintServiceTests : IDisposable
         Assert.Equal(before, requests);
     }
 
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(false, 0)]
+    public async Task SlowThumbnailIsReadForAsLongAsItKeepsArriving(bool keepsArriving, int added)
+    {
+        var data = await Jpeg().Content.ReadAsByteArrayAsync();
+        var server = new FakeServer((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new SlowStream(data, pieces: 8, TimeSpan.FromMilliseconds(150), stallsAt: keepsArriving ? null : 4)),
+        }));
+        var id = Guid.NewGuid();
+        var service = Service(server, new() { [id] = MetadataSource.TMDB }, new FastClock(), stallTimeout: TimeSpan.FromSeconds(1));
+
+        Assert.Equal(added, await service.AddAsync(new Dictionary<Guid, Guid> { [id] = id }, CancellationToken.None));
+    }
+
     [Fact]
     public async Task FingerprintsAreKeptWhenAScanIsCancelled()
     {
@@ -220,7 +236,7 @@ public sealed class FingerprintServiceTests : IDisposable
         }
     }
 
-    private FingerprintService Service(FakeServer server, Dictionary<Guid, MetadataSource> sources, TimeProvider? clock = null, TimeSpan? saveInterval = null)
+    private FingerprintService Service(FakeServer server, Dictionary<Guid, MetadataSource> sources, TimeProvider? clock = null, TimeSpan? saveInterval = null, TimeSpan? stallTimeout = null)
     {
         var stored = sources.ToDictionary(pair => pair.Key, pair => Fake.Of<IImage>((method, _) => method switch
         {
@@ -235,7 +251,11 @@ public sealed class FingerprintServiceTests : IDisposable
             "GetTemplateUrlForSource" => Equals(arguments[0], MetadataSource.TMDB) ? "https://image.tmdb.org/t/p/original/{0}" : "https://anidb.example/{0}",
             _ => throw new NotSupportedException(method),
         });
-        return new FingerprintService(images, server, StorePath, NullLogger<FingerprintService>.Instance, clock) { SaveInterval = saveInterval ?? TimeSpan.FromSeconds(10) };
+        return new FingerprintService(images, server, StorePath, NullLogger<FingerprintService>.Instance, clock) 
+        {
+            SaveInterval = saveInterval ?? TimeSpan.FromSeconds(10),
+            StallTimeout = stallTimeout ?? TimeSpan.FromSeconds(30),
+        };
     }
 
     private static HttpResponseMessage Jpeg()
@@ -266,6 +286,18 @@ public sealed class FingerprintServiceTests : IDisposable
             {
                 _now.AddOrUpdate(host, 0, (_, count) => count - 1);
             }
+        }
+    }
+
+    /// <summary>Gives its data in pieces with a wait before each, and can stop for good at one of them.</summary>
+    private sealed class SlowStream(byte[] data, int pieces, TimeSpan wait, int? stallsAt) : MemoryStream(data)
+    {
+        private int _piece;
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(_piece++ == stallsAt ? Timeout.InfiniteTimeSpan : wait, cancellationToken);
+            return await base.ReadAsync(buffer[..Math.Min(buffer.Length, (int)(Length / pieces) + 1)], cancellationToken);
         }
     }
 

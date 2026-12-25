@@ -102,7 +102,39 @@ public sealed class JellyfinShowPostersTests : IDisposable
         _jellyfin.Items[Id(240)].Tag = "replaced";
         _jellyfin.Answer = _ => _jellyfin.Requests.Count == 1 ? new HttpResponseMessage(HttpStatusCode.InternalServerError) : null;
 
-        Assert.Equal((1, 100), await _posters.ReconcileAsync(CancellationToken.None));
+        Assert.Equal((1, 0), await _posters.ReconcileAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task AnItemJellyfinCannotReturnOnlyKeepsItselfFromBeingChecked()
+    {
+        Record(250);
+        _jellyfin.Items[Id(41)].Tag = "replaced";
+        _jellyfin.Items[Id(43)].Tag = "replaced";
+        _jellyfin.Items.Remove(Id(44));
+        _jellyfin.Answer = request => request.Method == HttpMethod.Get && request.RequestUri!.Query.Contains(Id(42), StringComparison.Ordinal)
+            ? new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            : null;
+
+        Assert.Equal((2, 1), await _posters.ReconcileAsync(CancellationToken.None));
+
+        Assert.Equal([Id(41), Id(43)], _jellyfin.Uploaded);
+        Assert.Equal(249, Recorded);
+        Assert.True(_store.Read(state => state.Uploads.ContainsKey("show42")));
+        Assert.Equal(1, _log.Warnings);
+        Assert.InRange(_jellyfin.Requests.Count, 3, 25);
+    }
+
+    [Fact]
+    public async Task ACheckDoesNotAskForEveryItemAloneWhenJellyfinCanReturnNone()
+    {
+        Record(1000);
+        _jellyfin.Answer = _ => new HttpResponseMessage(HttpStatusCode.InternalServerError);
+
+        Assert.Equal((0, 1000), await _posters.ReconcileAsync(CancellationToken.None));
+
+        Assert.InRange(_jellyfin.Requests.Count, 10, 10 + (2 * JellyfinShowPosters.MostSplits));
+        Assert.Equal(1000, Recorded);
     }
 
     [Theory]
