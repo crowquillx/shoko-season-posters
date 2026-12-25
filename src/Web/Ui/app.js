@@ -49,6 +49,7 @@
   // Whether the plan shown is unfinished: 'running' while the server checks it for lookalikes, 'stopped' when that
   // failed or cannot be followed, and null once it is final. Nothing can be changed until then.
   let check = null;
+  let loadError = '';
   let following = 0;
   // Each listed show's plan and its section, by key, and each poster chooser by its panel.
   const listed = new Map();
@@ -276,6 +277,7 @@
     } catch (error) {
       if (check) stopCheck(error.message);
       else el.retry.hidden = false;
+      loadError = error.message;
       throw error;
     }
     el.retry.hidden = true;
@@ -1203,7 +1205,16 @@
       showSettings(false);
       return;
     }
-    run(openSettings, 'Loading settings…').then((ok) => { if (ok && plan) render(); });
+    run(openSettings, 'Loading settings…').then((ok) => {
+      if (!ok) return;
+      if (plan) {
+        render();
+      } else {
+        // Without a list, the summary still says why there is none.
+        el.summary.textContent = loadError;
+        el.summary.classList.add('error');
+      }
+    });
   });
 
   const filterChanged = () => {
