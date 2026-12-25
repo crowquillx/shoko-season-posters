@@ -148,7 +148,7 @@ public sealed class JellyfinShowPostersTests : IDisposable
     [Fact]
     public async Task ManyBadItemsAtTheStartDoNotKeepTheOthersFromEverBeingChecked()
     {
-        RecordWithBadItemsAtTheStart(10);
+        RecordWithBadItems(250, [.. Enumerable.Range(0, 10)]);
         for (var item = 10; item < 250; item++)
             _jellyfin.Items[Id(item)].Tag = "replaced";
 
@@ -160,9 +160,27 @@ public sealed class JellyfinShowPostersTests : IDisposable
     }
 
     [Fact]
+    public async Task ACheckThatGotNoAnswerAtAllDoesNotStartTheNextOneInTheSamePlace()
+    {
+        // Every part the first check gets down to holds a bad item.
+        int[] bad = [0, 1, 2, 3, 4, 6, 12, 25, 50];
+        RecordWithBadItems(100, bad);
+        foreach (var item in Enumerable.Range(0, 100).Except(bad))
+            _jellyfin.Items[Id(item)].Tag = "replaced";
+
+        await _posters.ReconcileAsync(CancellationToken.None);
+        Assert.Empty(_jellyfin.Uploaded);
+
+        for (var check = 0; check < 3; check++)
+            await _posters.ReconcileAsync(CancellationToken.None);
+        Assert.Equal(91, _jellyfin.Uploaded.Distinct().Count());
+        Assert.Equal(100, Recorded);
+    }
+
+    [Fact]
     public async Task ACheckThatIsInterruptedKeepsThePlaceToStartFrom()
     {
-        RecordWithBadItemsAtTheStart(10);
+        RecordWithBadItems(250, [.. Enumerable.Range(0, 10)]);
         await _posters.ReconcileAsync(CancellationToken.None);
         var answer = _jellyfin.Answer;
 
@@ -404,11 +422,11 @@ public sealed class JellyfinShowPostersTests : IDisposable
             return (true, true);
         });
 
-    /// <summary>Records 250 posters, of which Jellyfin cannot return the first ones.</summary>
-    private void RecordWithBadItemsAtTheStart(int count)
+    /// <summary>Records posters, some of which Jellyfin cannot return.</summary>
+    private void RecordWithBadItems(int count, int[] badItems)
     {
-        Record(250);
-        var bad = Enumerable.Range(0, count).Select(Id).ToArray();
+        Record(count);
+        var bad = badItems.Select(Id).ToArray();
         _jellyfin.Answer = request => request.Method == HttpMethod.Get && bad.Any(id => request.RequestUri!.Query.Contains(id, StringComparison.Ordinal))
             ? new HttpResponseMessage(HttpStatusCode.InternalServerError)
             : null;

@@ -246,9 +246,8 @@ public sealed class JellyfinShowPosters(
             }
         }
 
-        // A check that was interrupted, or that Jellyfin only answered with errors, says nothing about where to start.
-        if (answered)
-            _startAt = skipped;
+        // Not after a check that was interrupted, which says nothing about where to start.
+        _startAt = skipped;
         return (uploaded, failed);
     }
 
