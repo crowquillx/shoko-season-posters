@@ -2,6 +2,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Shoko.Abstractions.Plugin;
 using Shoko.SeasonPosters.Planning;
 
@@ -161,6 +163,7 @@ public sealed class StateStore
     private readonly Lock _lock = new();
     private readonly string _path;
     private readonly string _recentPath;
+    private readonly ILogger _logger;
     private PluginState? _state;
 
     /// <summary>The state file the recorded entries add to, or null when the next change has to save all of it.</summary>
@@ -174,13 +177,14 @@ public sealed class StateStore
     private long _recentLength;
     private long _syncedAt;
 
-    public StateStore(PluginPaths<Plugin> paths)
-        : this(Path.Combine(paths.DatabasePath, "state.json"))
+    public StateStore(PluginPaths<Plugin> paths, ILogger<StateStore> logger)
+        : this(Path.Combine(paths.DatabasePath, "state.json"), logger)
     {
     }
 
-    internal StateStore(string path)
+    internal StateStore(string path, ILogger? logger = null)
     {
+        _logger = logger ?? NullLogger.Instance;
         _path = path;
         _recentPath = Path.ChangeExtension(path, ".recent.jsonl");
     }
@@ -256,7 +260,7 @@ public sealed class StateStore
         if (!File.Exists(_path))
             return new PluginState();
 
-        var text = File.ReadAllText(_path);
+        var text = ReadFile(_path, File.ReadAllText);
         var state = JsonSerializer.Deserialize<PluginState>(text, Options) ?? new PluginState();
         var saved = SavedFile.Of(_path, text);
         var recent = ReadRecent(saved);
@@ -273,6 +277,23 @@ public sealed class StateStore
         return state;
     }
 
+    /// <summary>
+    /// Reads a file that must not be passed over when it cannot be read, since going on without it would forget which
+    /// posters are this plugin's. Logs which file it is, as the error reaches the user far from here.
+    /// </summary>
+    private T ReadFile<T>(string path, Func<string, T> read)
+    {
+        try
+        {
+            return read(path);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogError(exception, "Season Posters could not read {Path}, and does nothing until it can.", path);
+            throw;
+        }
+    }
+
     /// <summary>The entries recorded on top of a state file, up to the first line that was not written completely.</summary>
     private List<PluginState> ReadRecent(SavedFile saved)
     {
@@ -280,7 +301,7 @@ public sealed class StateStore
         if (!File.Exists(_recentPath))
             return recent;
 
-        var lines = File.ReadAllLines(_recentPath);
+        var lines = ReadFile(_recentPath, File.ReadAllLines);
         if (lines.Length == 0 || lines[0] != saved.Hash)
             return recent;
 

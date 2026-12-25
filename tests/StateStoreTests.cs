@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 
 namespace Shoko.SeasonPosters.Tests;
 
@@ -283,6 +284,25 @@ public sealed class StateStoreTests : IDisposable
         Assert.Empty(new StateStore(StatePath).Read(state => state.Uploads.Keys.ToArray()));
     }
 
+    [Theory]
+    [InlineData("state.json")]
+    [InlineData("state.recent.jsonl")]
+    public void AFileThatCannotBeReadIsNamedInTheLog(string name)
+    {
+        var path = Path.Combine(_directory, "state.json");
+        var store = new StateStore(path);
+        store.Update(state => (true, (state.Pins[1] = Guid.NewGuid()) != Guid.Empty));
+        store.Record(state => state.Assigned[2] = Guid.NewGuid());
+        var log = new ErrorLog();
+        var reloaded = new StateStore(path, log);
+
+        using (new FileStream(Path.Combine(_directory, name), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Assert.Throws<IOException>(() => reloaded.Read(state => state.Assigned.Count));
+
+        Assert.EndsWith(name, Assert.Single(log.Paths), StringComparison.Ordinal);
+        Assert.Equal(1, reloaded.Read(state => state.Assigned.Count));
+    }
+
     [Fact]
     public void AStateFileFromAnOlderVersionIsReadAndAddedTo()
     {
@@ -430,4 +450,20 @@ public sealed class StateStoreTests : IDisposable
 
     private static Planning.ShowPlan Show(string key, int? groupId, Guid? showPoster)
         => new(key, groupId, "Show", 7, Planning.SplitSeasonPolicy.AniDbPoster, Planning.ShowPosterMode.JellyfinUpload, showPoster, [], []);
+
+    private sealed class ErrorLog : ILogger
+    {
+        public List<string> Paths { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel is LogLevel.Error && state is IEnumerable<KeyValuePair<string, object?>> values)
+                Paths.Add($"{values.First(value => value.Key == "Path").Value}");
+        }
+    }
 }

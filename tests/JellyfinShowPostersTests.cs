@@ -126,6 +126,37 @@ public sealed class JellyfinShowPostersTests : IDisposable
     }
 
     [Fact]
+    public async Task PostersLeftUncheckedForManyBadItemsComeFirstInTheNextCheck()
+    {
+        Record(1500);
+        var bad = Enumerable.Range(0, 15).Select(batch => Id((batch * 100) + 42)).ToArray();
+        for (var batch = 0; batch < 15; batch++)
+            _jellyfin.Items[Id((batch * 100) + 60)].Tag = "replaced";
+        _jellyfin.Answer = request => request.Method == HttpMethod.Get && bad.Any(id => request.RequestUri!.Query.Contains(id, StringComparison.Ordinal))
+            ? new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            : null;
+
+        await _posters.ReconcileAsync(CancellationToken.None);
+        Assert.InRange(_jellyfin.Uploaded.Count, 5, 14);
+
+        await _posters.ReconcileAsync(CancellationToken.None);
+        await _posters.ReconcileAsync(CancellationToken.None);
+        Assert.Equal(15, _jellyfin.Uploaded.Distinct().Count());
+        Assert.Equal(1500, Recorded);
+    }
+
+    [Fact]
+    public async Task ABadItemInEachHalfOfTheFirstBatchDoesNotKeepOthersFromBeingChecked()
+    {
+        Record(200);
+        _jellyfin.Answer = request => request.RequestUri!.Query.Contains(Id(0), StringComparison.Ordinal) || request.RequestUri.Query.Contains(Id(99), StringComparison.Ordinal)
+            ? new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            : null;
+
+        Assert.Equal((0, 2), await _posters.ReconcileAsync(CancellationToken.None));
+    }
+
+    [Fact]
     public async Task ACheckDoesNotAskForEveryItemAloneWhenJellyfinCanReturnNone()
     {
         Record(1000);
@@ -133,7 +164,7 @@ public sealed class JellyfinShowPostersTests : IDisposable
 
         Assert.Equal((0, 1000), await _posters.ReconcileAsync(CancellationToken.None));
 
-        Assert.InRange(_jellyfin.Requests.Count, 10, 10 + (2 * JellyfinShowPosters.MostSplits));
+        Assert.InRange(_jellyfin.Requests.Count, 10, 10 + (2 * JellyfinShowPosters.MostSplitsUnanswered));
         Assert.Equal(1000, Recorded);
     }
 
