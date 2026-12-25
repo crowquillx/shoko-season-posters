@@ -36,25 +36,40 @@ public sealed class ShokoLibrary(
         var settings = configuration.Load();
         var shows = new List<ShowFacts>();
         foreach (var group in groups.GetAllGroups())
-        {
-            if (group.Groups.Count > 0)
-            {
-                foreach (var series in group.Series)
-                    shows.Add(BuildShow(SeriesKey(series.LocalID), null, series.Title, series.LocalID, [series], settings, state));
+            AddShows(shows, group, settings, state);
+        return shows;
+    }
 
-                if (group.Series.Count > 0)
-                {
-                    var main = group.Series.Any(series => series.LocalID == group.MainSeriesID) ? group.MainSeriesID : group.Series[0].LocalID;
-                    shows.Add(BuildShow(SiloGroupKey(group.LocalID), group.LocalID, group.Title, main, group.Series, settings, state, isSiloOnly: true));
-                }
-            }
-            else if (group.Series.Count > 0)
+    /// <summary>
+    /// The shows made from the group a series is in, in the order <see cref="ReadShows"/> gives them. Empty when the
+    /// series or its group is gone.
+    /// </summary>
+    public IReadOnlyList<ShowFacts> ReadShowsWith(int seriesId, PluginState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        var shows = new List<ShowFacts>();
+        if (GetSeries(seriesId) is { } series && groups.GetGroupByID(series.ParentGroupID) is { } group)
+            AddShows(shows, group, configuration.Load(), state);
+        return shows;
+    }
+
+    private void AddShows(List<ShowFacts> shows, IShokoGroup group, SeasonPostersConfiguration settings, PluginState state)
+    {
+        if (group.Groups.Count > 0)
+        {
+            foreach (var series in group.Series)
+                shows.Add(BuildShow(SeriesKey(series.LocalID), null, series.Title, series.LocalID, [series], settings, state));
+
+            if (group.Series.Count > 0)
             {
-                shows.Add(BuildShow(GroupKey(group.LocalID), group.LocalID, group.Title, group.MainSeriesID, group.Series, settings, state));
+                var main = group.Series.Any(series => series.LocalID == group.MainSeriesID) ? group.MainSeriesID : group.Series[0].LocalID;
+                shows.Add(BuildShow(SiloGroupKey(group.LocalID), group.LocalID, group.Title, main, group.Series, settings, state, isSiloOnly: true));
             }
         }
-
-        return shows;
+        else if (group.Series.Count > 0)
+        {
+            shows.Add(BuildShow(GroupKey(group.LocalID), group.LocalID, group.Title, group.MainSeriesID, group.Series, settings, state));
+        }
     }
 
     private ShowFacts BuildShow(
