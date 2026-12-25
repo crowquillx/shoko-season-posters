@@ -529,6 +529,48 @@ public class KeptComparisonTests
     }
 
     [Fact]
+    public void FirstRoundOnlyAsksForThePostersItPicks()
+    {
+        var random = new Random(1);
+        var show = Show(random, [], 20, 200);
+        var lookalikes = new FingerprintLookalikes(_ => null, LookalikePolicy.AvoidSameArtwork);
+
+        var plan = PosterPlanner.Plan(show, Options, lookalikes);
+
+        var picked = plan.Series.Select(series => series.ImageId).Append(plan.JellyfinPosterImageId).OfType<Guid>();
+        Assert.Equal(picked.Order(), lookalikes.Missing.Values.Order());
+    }
+
+    [Theory]
+    [InlineData(1, 200)]
+    [InlineData(2, 12)]
+    [InlineData(3, 2)]
+    [InlineData(4, 1)]
+    public void RoundsEndSoonAtThePlanOfAFullyKnownLibrary(int seed, int artworks)
+    {
+        var random = new Random(seed);
+        var prints = new Dictionary<Guid, PosterFingerprint>();
+        var show = Show(random, prints, 24, artworks);
+        var expected = PosterPlanner.Plan(show, Options, new FingerprintLookalikes(prints.GetValueOrDefault, LookalikePolicy.AvoidSameArtwork));
+
+        var known = new Dictionary<Guid, PosterFingerprint>();
+        for (var round = 1; ; round++)
+        {
+            Assert.InRange(round, 1, 12);
+            var lookalikes = new FingerprintLookalikes(known.GetValueOrDefault, LookalikePolicy.AvoidSameArtwork);
+            var plan = PosterPlanner.Plan(show, Options, lookalikes);
+            if (lookalikes.Missing.Count == 0)
+            {
+                Assert.Equal(Describe(expected), Describe(plan));
+                return;
+            }
+
+            foreach (var key in lookalikes.Missing.Keys)
+                known[key] = prints[key];
+        }
+    }
+
+    [Fact]
     public void NextScanMakesOnlyNewComparisons()
     {
         var random = new Random(1);
