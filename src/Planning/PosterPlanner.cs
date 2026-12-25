@@ -8,8 +8,12 @@ public static class PosterPlanner
     private const string SpecialsOwner = "specials";
     private const string SpecialsOwnerLabel = "Specials";
 
-    /// <summary>How many further candidates to queue for fingerprinting when a pick could not be compared yet.</summary>
-    private const int Lookahead = 6;
+    /// <summary>
+    /// When a pick could not be compared yet, how many further candidates to queue for fingerprinting for each
+    /// lookalike already passed over. Most first picks are kept, so nothing is queued behind them, while a long run of
+    /// lookalikes takes few rounds because each one looks three times as far.
+    /// </summary>
+    private const int LookaheadPerLookalike = 2;
 
     public static ShowPlan Plan(ShowFacts show, IReadOnlyList<string> languages, int minimumSeasonSharePercent)
         => Plan(show, new PlanOptions(languages, minimumSeasonSharePercent), NoLookalikes.Instance);
@@ -365,6 +369,7 @@ public static class PosterPlanner
     private static PosterCandidate? Pick(IReadOnlyList<PosterCandidate> ranked, UsedPosters used, ILookalikes lookalikes, Likeness worstAccepted)
     {
         PosterCandidate? fallback = null;
+        var passedOver = 0;
         for (var index = 0; index < ranked.Count; index++)
         {
             var candidate = ranked[index];
@@ -374,17 +379,18 @@ public static class PosterPlanner
             var likeness = used.Resemblance(candidate);
             if (likeness is Likeness.Different)
             {
-                // A poster that could not be compared yet may turn out to be a lookalike, so queue the next few as well
-                // and the next planning round can move straight past it.
+                // A poster that could not be compared yet may turn out to be a lookalike too, so queue the next few as
+                // well and the next planning round can move straight past it.
                 if (!lookalikes.IsKnown(candidate))
                 {
-                    foreach (var next in ranked.Skip(index + 1).Take(Lookahead))
+                    foreach (var next in ranked.Skip(index + 1).Take(passedOver * LookaheadPerLookalike))
                         lookalikes.IsKnown(next);
                 }
 
                 return candidate;
             }
 
+            passedOver++;
             if (fallback is null && likeness <= worstAccepted)
                 fallback = candidate;
         }

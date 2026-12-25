@@ -30,11 +30,6 @@ public sealed class PosterService(
     ConfigurationProvider<SeasonPostersConfiguration> configuration,
     ILogger<PosterService> logger)
 {
-    /// <summary>
-    /// Each round fingerprints the posters the last one compared without one. Most shows settle in two or three, and
-    /// a poster still unchecked after the last round counts as different.
-    /// </summary>
-    private const int MaxLookalikeRounds = 6;
     private const int MaxLookalikeQueries = 300;
 
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -402,7 +397,10 @@ public sealed class PosterService(
             settings.MinimumSeasonSharePercent,
             PosterRanking.ParseLanguages(settings.ShowPosterLanguages));
         var roundStart = 0m;
-        for (var round = 1; ; round++)
+
+        // Each round fingerprints the posters the last one compared without one, and most libraries settle in three or
+        // four. It always ends: a round is only followed by another when it added a fingerprint, and none is lost.
+        while (true)
         {
             var lookalikes = new FingerprintLookalikes(fingerprints.Find, settings.Lookalikes, comparisons);
             var plans = new Dictionary<string, ShowPlan>(StringComparer.Ordinal);
@@ -416,7 +414,6 @@ public sealed class PosterService(
 
             var roundEnd = roundStart + ((100 - roundStart) * 0.8m);
             if (lookalikes.Missing.Count == 0
-                || round == MaxLookalikeRounds
                 || await fingerprints.AddAsync(lookalikes.Missing, cancellationToken, progress?.Part(roundStart, roundEnd)).ConfigureAwait(false) == 0)
                 return shows.Select(show => plans[show.Key]).ToArray();
 
