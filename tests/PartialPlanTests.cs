@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using ImageMagick;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -300,7 +301,7 @@ public sealed class PartialPlanTests : IDisposable
     {
         private readonly Dictionary<string, Guid> _ids = [];
         private readonly Dictionary<Guid, (string Name, IImage Image)> _images = [];
-        private readonly HashSet<Guid> _onDisk = [];
+        private readonly ConcurrentDictionary<Guid, bool> _onDisk = [];
         private readonly Dictionary<int, Guid> _preferred = [];
         private readonly Dictionary<int, IShokoSeries> _series = [];
         private readonly Dictionary<int, int> _groupOf = new() { [11] = 1, [12] = 1, [13] = 1, [21] = 2, [22] = 2, [31] = 3, [41] = 4 };
@@ -345,7 +346,7 @@ public sealed class PartialPlanTests : IDisposable
                 "GetImageByID" => _images.TryGetValue((Guid)arguments[0]!, out var found) ? found.Image : null,
                 "GetTemplateUrlForSource" => "https://image.tmdb.org/t/p/original/{0}",
                 "UploadImage" => _images[AddImage($"upload-{_images.Count}", onDisk: true)].Image,
-                "DownloadImage" => Task.FromResult(_onDisk.Add(((IImage)arguments[0]!).ID)),
+                "DownloadImage" => Task.FromResult(_onDisk.TryAdd(((IImage)arguments[0]!).ID, true)),
                 "SetPreferredImageForEntity" => SetPreferred(((IShokoSeries)arguments[0]!).LocalID, ((IImage)arguments[2]!).ID),
                 _ => throw new NotSupportedException(method),
             });
@@ -385,7 +386,7 @@ public sealed class PartialPlanTests : IDisposable
 
             var id = _ids[name] = new Guid(_ids.Count + 1, 0, 0, new byte[8]);
             if (onDisk)
-                _onDisk.Add(id);
+                _onDisk.TryAdd(id, true);
             var ordering = name[^1] - '0';
             _images[id] = (name, Fake.Of<IImage>((method, _) => method switch
             {
@@ -395,7 +396,7 @@ public sealed class PartialPlanTests : IDisposable
                 "get_Height" => 1500,
                 "get_Rating" => 9.0 - ordering,
                 "get_RatingVotes" => 5,
-                "get_IsAvailable" => _onDisk.Contains(id),
+                "get_IsAvailable" => _onDisk.ContainsKey(id),
                 "get_Source" => MetadataSource.TMDB,
                 "get_ResourceID" => name,
                 "GetStream" => Read(name),
