@@ -11,6 +11,11 @@ using Shoko.SeasonPosters.Library;
 
 namespace Shoko.SeasonPosters;
 
+/// <param name="CreatedAt">
+/// When the whole library was last read. A change on the review page updates its own shows and keeps this time, since
+/// every other show is still as old as this.
+/// </param>
+/// <param name="Shows">Every show's plan.</param>
 public sealed record LibraryPlan(DateTimeOffset CreatedAt, IReadOnlyList<ShowPlan> Shows);
 
 public sealed record ApplyResult(int Changed, int Failed, int JellyfinUploaded, int JellyfinFailed, int ShowPostersFailed = 0);
@@ -30,13 +35,25 @@ public sealed class PosterService(
     private readonly SemaphoreSlim _gate = new(1, 1);
     private volatile LibraryPlan? _latest;
 
+    /// <summary>The settings the latest plan was made with. Only used while holding the gate.</summary>
+    private PlanSettings? _latestSettings;
+
     /// <summary>
-    /// The comparisons the last scan used, so the next one only makes new ones. A finished scan replaces them whole,
+    /// Whether a change was made that the latest plan may not show yet, because the change or its planning did not
+    /// finish. The next planning then reads the whole library. Only used while holding the gate.
+    /// </summary>
+    private bool _unplannedChange;
+
+    /// <summary>
+    /// The comparisons the last full scan used, so the next one only makes new ones. A finished scan replaces them whole,
     /// so the review page's checks can read them during a scan.
     /// </summary>
     private volatile IReadOnlyDictionary<(PosterFingerprint, PosterFingerprint), Likeness>? _comparisons;
 
     public LibraryPlan? Latest => _latest;
+
+    /// <summary>How many comparisons are kept for the next scan, for tests.</summary>
+    internal int ComparisonsKept => _comparisons?.Count ?? 0;
 
     public async Task<LibraryPlan> ScanAsync(CancellationToken cancellationToken, IProgress<decimal>? progress = null)
     {
@@ -71,6 +88,7 @@ public sealed class PosterService(
             var plan = await ScanCoreAsync(cancellationToken, steps.Part(0, 60)).ConfigureAwait(false);
             var shows = showKeys is null ? plan.Shows : plan.Shows.Where(show => showKeys.Contains(show.Key)).ToArray();
             var decisions = shows.SelectMany(show => show.Series).Where(item => item.Action is DecisionAction.SetPreferred).ToArray();
+            _unplannedChange = true;
             var posters = decisions.Select(item => item.ImageId!.Value).Concat(ShowPosterIds(shows));
             await images.DownloadAllAsync(posters, logger, steps.Part(60, 80), cancellationToken).ConfigureAwait(false);
             var setting = steps.Part(80, 85);
@@ -110,13 +128,14 @@ public sealed class PosterService(
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var current = StartChange();
             store.Update(state =>
             {
                 state.Pins[seriesId] = imageId;
                 return (true, true);
             });
             var applied = await SetPreferredAsync(seriesId, imageId).ConfigureAwait(false);
-            await ScanCoreAsync(cancellationToken).ConfigureAwait(false);
+            await PlanChangeAsync(current, seriesId, cancellationToken).ConfigureAwait(false);
             return applied;
         }
         finally
@@ -143,19 +162,20 @@ public sealed class PosterService(
         try
         {
             var series = library.GetSeries(seriesId);
-            var current = series is null
+            var preferred = series is null
                 ? []
                 : ((IWithImages)series).GetImages(new() { ImageType = ImageEntityType.Primary, IsPreferred = true, LinkedEntityImages = false });
+            var current = StartChange();
             store.Update(state =>
             {
                 state.Pins.Remove(seriesId);
 
                 // The poster stays preferred for now, and marking it as ours lets the next apply replace it.
-                if (current.Count > 0)
-                    state.Assigned[seriesId] = current[0].ID;
+                if (preferred.Count > 0)
+                    state.Assigned[seriesId] = preferred[0].ID;
                 return (true, true);
             });
-            await ScanCoreAsync(cancellationToken).ConfigureAwait(false);
+            await PlanChangeAsync(current, seriesId, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -168,6 +188,7 @@ public sealed class PosterService(
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var current = StartChange();
             store.Update(state =>
             {
                 if (!state.Shows.TryGetValue(showKey, out var settings))
@@ -175,7 +196,10 @@ public sealed class PosterService(
                 change(settings);
                 return (true, true);
             });
-            await ScanCoreAsync(cancellationToken).ConfigureAwait(false);
+
+            // Any series of the show leads to the group it is made from.
+            var seriesId = current?.Shows.FirstOrDefault(show => show.Key == showKey)?.Series.FirstOrDefault()?.SeriesId;
+            await PlanChangeAsync(current, seriesId, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -267,21 +291,111 @@ public sealed class PosterService(
                 .ToArray());
     }
 
-    /// <param name="cancellationToken">Cancels the scan.</param>
-    /// <param name="progress">
-    /// Where to report how far the scan is, or null. Fingerprinting takes nearly all of a first scan. Most of it is in
-    /// the first round, so each round gets four fifths of what is left.
-    /// </param>
+    /// <summary>
+    /// Notes that a change is being made, and returns the plan it can be planned into, or null when the latest plan
+    /// already missed an earlier change.
+    /// </summary>
+    private LibraryPlan? StartChange()
+    {
+        var current = _unplannedChange ? null : _latest;
+        _unplannedChange = true;
+        return current;
+    }
+
+    /// <summary>
+    /// Plans again only the shows made from the changed series' group, and puts them in the current plan. A change
+    /// reaches no further: shows are planned apart, except that a group's Silo-only show uses its series' own shows.
+    /// Reads the whole library instead when there is no plan to put them in, or the group no longer matches it.
+    /// </summary>
+    private async Task PlanChangeAsync(LibraryPlan? current, int? seriesId, CancellationToken cancellationToken)
+    {
+        var settings = PlanSettings.From(configuration.Load());
+        if (current is not null && seriesId is { } id && settings == _latestSettings)
+        {
+            var shows = store.Read(state => library.ReadShowsWith(id, state));
+            if (FindShows(current.Shows, shows) is { } start)
+            {
+                // Starts from the last scan's comparisons but leaves them as they are. Keeping only the ones used here
+                // would lose every other show's, and the next scan would have to make them again.
+                var comparisons = new PosterComparisons(_comparisons);
+                var plans = await PlanShowsAsync(shows, settings, comparisons, cancellationToken).ConfigureAwait(false);
+                var updated = current.Shows.ToArray();
+                plans.CopyTo(updated, start);
+                SetLatest(current with { Shows = updated }, settings);
+                return;
+            }
+        }
+
+        await ScanCoreAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Where a group's shows are in a plan, or null unless the plan has the same shows there with the same series, as
+    /// it does not after a series moved or the group was split up.
+    /// </summary>
+    private static int? FindShows(IReadOnlyList<ShowPlan> plans, IReadOnlyList<ShowFacts> shows)
+    {
+        if (shows.Count == 0)
+            return null;
+
+        var start = 0;
+        while (start < plans.Count && plans[start].Key != shows[0].Key)
+            start++;
+        if (start + shows.Count > plans.Count)
+            return null;
+
+        for (var index = 0; index < shows.Count; index++)
+        {
+            var plan = plans[start + index];
+            if (plan.Key != shows[index].Key
+                || !plan.Series.Select(series => series.SeriesId).ToHashSet().SetEquals(shows[index].Series.Select(series => series.Id)))
+                return null;
+        }
+
+        return start;
+    }
+
     private async Task<LibraryPlan> ScanCoreAsync(CancellationToken cancellationToken, ProgressRange? progress = null)
     {
         progress?.Report(0);
-        var settings = configuration.Load();
+        var settings = PlanSettings.From(configuration.Load());
+        var createdAt = DateTimeOffset.UtcNow;
+        var shows = store.Read(library.ReadShows);
+        var comparisons = new PosterComparisons(_comparisons);
+        var plan = new LibraryPlan(createdAt, await PlanShowsAsync(shows, settings, comparisons, cancellationToken, progress).ConfigureAwait(false));
+        SetLatest(plan, settings);
+        _comparisons = comparisons.Keep();
+        progress?.Report(100);
+        return plan;
+    }
+
+    private void SetLatest(LibraryPlan plan, PlanSettings settings)
+    {
+        _latest = plan;
+        _latestSettings = settings;
+        _unplannedChange = false;
+    }
+
+    /// <summary>Plans shows, in the order given. A Silo-only show needs its series' own shows among them.</summary>
+    /// <param name="shows">The shows to plan.</param>
+    /// <param name="settings">The settings to plan with.</param>
+    /// <param name="comparisons">The comparisons to start from, which the new ones are added to.</param>
+    /// <param name="cancellationToken">Cancels the planning.</param>
+    /// <param name="progress">
+    /// Where to report how far the planning is, or null. Fingerprinting takes nearly all of a first scan. Most of it is
+    /// in the first round, so each round gets four fifths of what is left.
+    /// </param>
+    private async Task<ShowPlan[]> PlanShowsAsync(
+        IReadOnlyList<ShowFacts> shows,
+        PlanSettings settings,
+        PosterComparisons comparisons,
+        CancellationToken cancellationToken,
+        ProgressRange? progress = null)
+    {
         var options = new PlanOptions(
             PosterRanking.ParseLanguages(settings.PosterLanguages),
             settings.MinimumSeasonSharePercent,
             PosterRanking.ParseLanguages(settings.ShowPosterLanguages));
-        var shows = store.Read(library.ReadShows);
-        var comparisons = new PosterComparisons(_comparisons);
         var roundStart = 0m;
 
         // Each round fingerprints the posters the last one compared without one, and most libraries settle in three or
@@ -298,16 +412,10 @@ public sealed class PosterService(
             foreach (var show in shows.Where(show => show.IsSiloOnly))
                 plans[show.Key] = PosterPlanner.Plan(show, options, lookalikes, decided);
 
-            var plan = new LibraryPlan(DateTimeOffset.UtcNow, shows.Select(show => plans[show.Key]).ToArray());
             var roundEnd = roundStart + ((100 - roundStart) * 0.8m);
             if (lookalikes.Missing.Count == 0
                 || await fingerprints.AddAsync(lookalikes.Missing, cancellationToken, progress?.Part(roundStart, roundEnd)).ConfigureAwait(false) == 0)
-            {
-                _latest = plan;
-                _comparisons = comparisons.Keep();
-                progress?.Report(100);
-                return plan;
-            }
+                return shows.Select(show => plans[show.Key]).ToArray();
 
             roundStart = roundEnd;
         }
@@ -355,5 +463,31 @@ public sealed class PosterService(
         images.SetPreferredImageForEntity(series, ImageEntityType.Primary, image);
         store.Record(state => state.Assigned[seriesId] = imageId);
         return true;
+    }
+
+    /// <summary>
+    /// The settings a plan depends on. A plan made with others is not updated in part, which would leave its shows
+    /// planned by different rules.
+    /// </summary>
+    private sealed record PlanSettings(
+        string? PosterLanguages,
+        string? ShowPosterLanguages,
+        int MinimumSeasonSharePercent,
+        LookalikePolicy Lookalikes,
+        SplitSeasonPolicy SplitSeasons,
+        ShowPosterMode ShowPoster,
+        ShowPosterText ShowPosterText,
+        SpecialsPosterMode SpecialsPoster)
+    {
+        public static PlanSettings From(SeasonPostersConfiguration settings)
+            => new(
+                settings.PosterLanguages,
+                settings.ShowPosterLanguages,
+                settings.MinimumSeasonSharePercent,
+                settings.Lookalikes,
+                settings.SplitSeasons,
+                settings.ShowPoster,
+                settings.ShowPosterText,
+                settings.SpecialsPoster);
     }
 }

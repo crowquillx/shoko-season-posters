@@ -183,6 +183,26 @@ public sealed class FingerprintServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task ThumbnailThatArrivesTooSlowlyIsGivenUpOn()
+    {
+        var requests = 0;
+        var data = await Jpeg().Content.ReadAsByteArrayAsync();
+        var server = new FakeServer((_, _) =>
+        {
+            Interlocked.Increment(ref requests);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StreamContent(new SlowStream(data, pieces: 100, TimeSpan.FromMilliseconds(100), stallsAt: null)),
+            });
+        });
+        var id = Guid.NewGuid();
+        var service = Service(server, new() { [id] = MetadataSource.TMDB }, new FastClock(), longestDownload: TimeSpan.FromMilliseconds(500));
+
+        Assert.Equal(0, await service.AddAsync(new Dictionary<Guid, Guid> { [id] = id }, CancellationToken.None));
+        Assert.Equal(1, requests);
+    }
+
+    [Fact]
     public async Task FingerprintsAreKeptWhenAScanIsCancelled()
     {
         using var stop = new CancellationTokenSource();
@@ -236,7 +256,7 @@ public sealed class FingerprintServiceTests : IDisposable
         }
     }
 
-    private FingerprintService Service(FakeServer server, Dictionary<Guid, MetadataSource> sources, TimeProvider? clock = null, TimeSpan? saveInterval = null, TimeSpan? stallTimeout = null)
+    private FingerprintService Service(FakeServer server, Dictionary<Guid, MetadataSource> sources, TimeProvider? clock = null, TimeSpan? saveInterval = null, TimeSpan? stallTimeout = null, TimeSpan? longestDownload = null)
     {
         var stored = sources.ToDictionary(pair => pair.Key, pair => Fake.Of<IImage>((method, _) => method switch
         {
@@ -255,6 +275,7 @@ public sealed class FingerprintServiceTests : IDisposable
         {
             SaveInterval = saveInterval ?? TimeSpan.FromSeconds(10),
             StallTimeout = stallTimeout ?? TimeSpan.FromSeconds(30),
+            LongestDownload = longestDownload ?? TimeSpan.FromMinutes(10),
         };
     }
 
