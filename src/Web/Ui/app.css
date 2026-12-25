@@ -41,6 +41,11 @@ p { margin: 2px 0 0; color: var(--muted); }
 header { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: center; margin-bottom: 16px; }
 /* A failed refresh is reported here, so it must be seen from anywhere in the list. */
 header:has(#retry:not([hidden])) { position: sticky; top: 0; z-index: 5; padding: 8px 0; background: var(--bg); }
+/* Seen from anywhere in the list, since it says why nothing can be applied yet and what the check changed. */
+.check { position: sticky; top: 0; z-index: 4; display: flex; gap: 12px; justify-content: space-between; align-items: center; margin-bottom: 14px; padding: 8px 14px; border-radius: 8px; color: var(--similar); background: var(--similar-bg); }
+.check[hidden] { display: none; }
+.check button { flex: none; }
+
 .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-width: 0; max-width: 100%; }
 select { max-width: 100%; min-width: 0; }
 .show-options label { max-width: 100%; min-width: 0; }

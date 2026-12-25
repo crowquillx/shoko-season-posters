@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Shoko.Abstractions.Config;
 using Shoko.Abstractions.Config.Services;
@@ -14,6 +15,7 @@ using Shoko.Abstractions.Metadata.Shoko;
 using Shoko.SeasonPosters.Imaging;
 using Shoko.SeasonPosters.Jellyfin;
 using Shoko.SeasonPosters.Library;
+using Shoko.SeasonPosters.Planning;
 using Fake = Shoko.SeasonPosters.Tests.LogoServiceTests.Fake;
 
 namespace Shoko.SeasonPosters.Tests;
@@ -44,8 +46,136 @@ public sealed class PosterServiceTests : IDisposable
         Assert.Equal(Poster, new StateStore(path).Read(state => state.Assigned[7]));
     }
 
+    [Fact]
+    public async Task TheFirstPlanIsShownWhileItsPostersAreStillChecked()
+    {
+        using var library = new CheckedLibrary();
+        var service = Service(Store(), library);
+
+        var early = await service.GetEarlyPlanAsync(CancellationToken.None);
+
+        Assert.True(early.IsUnfinished);
+        Assert.Equal(Poster, Assert.Single(Assert.Single(early.Shows).Series).ImageId);
+        Assert.Null(service.Latest);
+        Assert.Same(early, await service.GetEarlyPlanAsync(CancellationToken.None));
+        Assert.False(await service.WaitForFinishedPlanAsync(TimeSpan.Zero, CancellationToken.None));
+
+        library.FinishCheck();
+
+        Assert.True(await service.WaitForFinishedPlanAsync(Patience, CancellationToken.None));
+        var final = await service.GetEarlyPlanAsync(CancellationToken.None);
+        Assert.False(final.IsUnfinished);
+        Assert.Same(service.Latest, final);
+        Assert.Equal(1, library.Reads);
+    }
+
+    [Fact]
+    public async Task NothingIsAppliedOrStoredFromAnUnfinishedPlan()
+    {
+        using var library = new CheckedLibrary();
+        var store = Store();
+        var service = Service(store, library);
+        Assert.True((await service.GetEarlyPlanAsync(CancellationToken.None)).IsUnfinished);
+
+        var apply = service.ApplyAsync(null, CancellationToken.None);
+        var pin = service.PinAsync(7, Poster, CancellationToken.None);
+        await Task.Delay(100);
+
+        Assert.False(apply.IsCompleted);
+        Assert.False(pin.IsCompleted);
+        Assert.Empty(store.Read(state => state.Assigned.ToArray()));
+        Assert.Empty(store.Read(state => state.Pins.ToArray()));
+
+        library.FinishCheck();
+        Assert.Equal(1, (await apply).Changed);
+        Assert.True(await pin);
+
+        // A change is planned from the finished plan, never from the one shown early.
+        Assert.False(service.Latest!.IsUnfinished);
+        Assert.Equal(DecisionReason.Pinned, Assert.Single(Assert.Single(service.Latest.Shows).Series).Reason);
+    }
+
+    [Fact]
+    public async Task AFirstScanCarriesOnWhenTheRequestOrAnotherScanIsCancelled()
+    {
+        using var library = new CheckedLibrary();
+        var service = Service(Store(), library);
+        using var closed = new CancellationTokenSource();
+
+        // Someone's scan holds the turn and has shown its plan, and then their connection drops.
+        var scan = service.ScanAsync(closed.Token);
+        Assert.True((await service.GetEarlyPlanAsync(CancellationToken.None)).IsUnfinished);
+        var waiting = service.WaitForFinishedPlanAsync(Patience, closed.Token);
+        await closed.CancelAsync();
+        library.FinishCheck();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => scan);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+        Assert.True(await service.WaitForFinishedPlanAsync(Patience, CancellationToken.None));
+        Assert.NotNull(service.Latest);
+    }
+
+    [Fact]
+    public async Task WaitingForThePlanSaysWhenItsScanFailedAndAskingForThePlanTriesAgain()
+    {
+        using var library = new CheckedLibrary { Broken = true };
+        var service = Service(Store(), library);
+
+        // As after a restart, when a page asks about a check this server never started.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.WaitForFinishedPlanAsync(Patience, CancellationToken.None));
+        library.Broken = false;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.WaitForFinishedPlanAsync(Patience, CancellationToken.None));
+
+        library.FinishCheck();
+        Assert.NotNull(await service.GetEarlyPlanAsync(CancellationToken.None));
+        Assert.True(await service.WaitForFinishedPlanAsync(Patience, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task AStoppingServerDoesNotCallTheCheckFailed()
+    {
+        using var library = new CheckedLibrary();
+        using var stopping = new CancellationTokenSource();
+        var service = Service(Store(), library, stopping.Token);
+        await service.GetEarlyPlanAsync(CancellationToken.None);
+
+        var waiting = service.WaitForFinishedPlanAsync(Patience, CancellationToken.None);
+        await stopping.CancelAsync();
+        library.FinishCheck();
+
+        Assert.False(await waiting);
+        Assert.Null(service.Latest);
+    }
+
+    private static readonly TimeSpan Patience = TimeSpan.FromSeconds(30);
+
+    private StateStore Store() => new(Path.Combine(_directory, "state.json"));
+
+    /// <summary>Holds up reading the library's poster, and so its lookalike check, until told.</summary>
+    private sealed class CheckedLibrary : IDisposable
+    {
+        private readonly ManualResetEventSlim _finish = new();
+        private int _reads;
+
+        public int Reads => _reads;
+
+        public bool Broken { get; set; }
+
+        public void FinishCheck() => _finish.Set();
+
+        /// <summary>Returns no image, so the poster cannot be compared and the check ends there.</summary>
+        public Stream? Read()
+        {
+            Interlocked.Increment(ref _reads);
+            _finish.Wait(Patience);
+            return null;
+        }
+
+        public void Dispose() => _finish.Dispose();
+    }
+
     /// <summary>A library of one group with one series, whose only poster is AniDB's.</summary>
-    private static PosterService Service(StateStore store)
+    private static PosterService Service(StateStore store, CheckedLibrary? check = null, CancellationToken stopping = default)
     {
         IImage? preferred = null;
         var poster = Fake.Of<IImage>((method, _) => method switch
@@ -54,6 +184,7 @@ public sealed class PosterServiceTests : IDisposable
             "get_IsAvailable" => true,
             "get_Source" => MetadataSource.AniDB,
             "get_ResourceID" => "poster.jpg",
+            "GetStream" => check?.Read(),
             "get_Width" or "get_Height" or "get_RatingVotes" => 1000,
             _ => null,
         });
@@ -61,6 +192,7 @@ public sealed class PosterServiceTests : IDisposable
         var series = Fake.Of<IShokoSeries>((method, arguments) => method switch
         {
             "get_LocalID" or "get_AnidbAnimeID" => 7,
+            "get_ParentGroupID" => 3,
             "get_Title" => "Series",
             "get_Type" => AnimeType.TV,
             "get_LinkedSeasons" => Array.Empty<ISeason>(),
@@ -98,10 +230,16 @@ public sealed class PosterServiceTests : IDisposable
             "Load" => new SeasonPostersConfiguration(),
             _ => null,
         }));
-        var library = new ShokoLibrary(metadata, Fake.Of<IShokoGroupManager>((method, _) => method == "GetAllGroups" ? new[] { group } : null), images, configuration);
+        var library = new ShokoLibrary(metadata, Fake.Of<IShokoGroupManager>((method, _) => method switch
+        {
+            "GetAllGroups" => check?.Broken == true ? throw new InvalidOperationException() : new[] { group },
+            "GetGroupByID" => group,
+            _ => null,
+        }), images, configuration);
         var fingerprints = new FingerprintService(images, null!, Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString(), "fingerprints.json"), NullLogger<FingerprintService>.Instance);
         var jellyfin = new JellyfinShowPosters(null!, images, store, configuration, NullLogger<JellyfinShowPosters>.Instance);
-        return new PosterService(library, images, store, jellyfin, fingerprints, configuration, NullLogger<PosterService>.Instance);
+        var lifetime = Fake.Of<IHostApplicationLifetime>((_, _) => stopping);
+        return new PosterService(library, images, store, jellyfin, fingerprints, configuration, NullLogger<PosterService>.Instance, lifetime);
 
         object? Set(IImage image)
         {

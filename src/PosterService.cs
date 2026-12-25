@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Shoko.Abstractions.Config;
 using Shoko.Abstractions.Metadata.Containers;
@@ -11,7 +12,13 @@ using Shoko.SeasonPosters.Library;
 
 namespace Shoko.SeasonPosters;
 
-public sealed record LibraryPlan(DateTimeOffset CreatedAt, IReadOnlyList<ShowPlan> Shows);
+/// <param name="CreatedAt">When it was made.</param>
+/// <param name="Shows">Every show's plan.</param>
+/// <param name="IsUnfinished">
+/// Whether posters are still being checked for lookalikes, so its picks may change. It is only to look at: nothing is
+/// applied or stored from it.
+/// </param>
+public sealed record LibraryPlan(DateTimeOffset CreatedAt, IReadOnlyList<ShowPlan> Shows, bool IsUnfinished = false);
 
 public sealed record ApplyResult(int Changed, int Failed, int JellyfinUploaded, int JellyfinFailed, int ShowPostersFailed = 0);
 
@@ -23,7 +30,8 @@ public sealed class PosterService(
     JellyfinShowPosters jellyfin,
     FingerprintService fingerprints,
     ConfigurationProvider<SeasonPostersConfiguration> configuration,
-    ILogger<PosterService> logger)
+    ILogger<PosterService> logger,
+    IHostApplicationLifetime? lifetime = null)
 {
     /// <summary>
     /// Each round fingerprints the posters the last one compared without one. Most shows settle in two or three, and
@@ -41,7 +49,62 @@ public sealed class PosterService(
     /// </summary>
     private volatile IReadOnlyDictionary<(PosterFingerprint, PosterFingerprint), Likeness>? _comparisons;
 
+    /// <summary>
+    /// The first scan's plan while its posters are still checked for lookalikes. Only set until there is a finished
+    /// plan, and kept apart from <see cref="_latest"/> so nothing can take it for one.
+    /// </summary>
+    private volatile LibraryPlan? _unfinished;
+    private readonly TaskCompletionSource _anyPlan = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _finishedPlan = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly Lock _firstScanLock = new();
+    private readonly CancellationToken _stopping = lifetime?.ApplicationStopping ?? CancellationToken.None;
+    private Task? _firstScan;
+
+    /// <summary>The last finished plan, or null when there is none yet since the server started.</summary>
     public LibraryPlan? Latest => _latest;
+
+    /// <summary>
+    /// Returns the latest plan, or while the first scan still checks posters for lookalikes, its unfinished one. Starts
+    /// that scan when needed. It does not stop with the request, so closing or reloading the page loses no work.
+    /// </summary>
+    public async Task<LibraryPlan> GetEarlyPlanAsync(CancellationToken cancellationToken)
+    {
+        if (_latest is { } latest)
+            return latest;
+
+        var scan = StartFirstScan(retry: true);
+        await (await Task.WhenAny(_anyPlan.Task, scan).WaitAsync(cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+
+        // Read in this order, since a finished plan is set before the unfinished one is let go.
+        var unfinished = _unfinished;
+        return _latest ?? unfinished!;
+    }
+
+    /// <summary>
+    /// Waits for the first finished plan, but no longer than <paramref name="wait"/>, and returns whether there is one.
+    /// Throws when the scan making it failed, which is not tried again until <see cref="GetEarlyPlanAsync"/> is called.
+    /// </summary>
+    public async Task<bool> WaitForFinishedPlanAsync(TimeSpan wait, CancellationToken cancellationToken)
+    {
+        if (_latest is not null)
+            return true;
+
+        // After a restart nobody has started the scan yet.
+        var scan = StartFirstScan(retry: false);
+        try
+        {
+            await (await Task.WhenAny(_finishedPlan.Task, scan).WaitAsync(wait, cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+        }
+        catch (TimeoutException) when (!scan.IsFaulted)
+        {
+        }
+        catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
+        {
+            // Not a failure: the next server to start carries on from the fingerprints this one saved.
+        }
+
+        return _latest is not null;
+    }
 
     public async Task<LibraryPlan> ScanAsync(CancellationToken cancellationToken, IProgress<decimal>? progress = null)
     {
@@ -49,6 +112,37 @@ public sealed class PosterService(
         try
         {
             return await ScanCoreAsync(cancellationToken, new ProgressRange(progress)).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>Starts the scan that makes the first plan, or returns the one already started, so any number of pages share it.</summary>
+    private Task StartFirstScan(bool retry)
+    {
+        lock (_firstScanLock)
+        {
+            if (_firstScan is null || (retry && _firstScan is { IsFaulted: true } or { IsCanceled: true }))
+                _firstScan = Task.Run(RunFirstScanAsync);
+            return _firstScan;
+        }
+    }
+
+    private async Task RunFirstScanAsync()
+    {
+        await _gate.WaitAsync(_stopping).ConfigureAwait(false);
+        try
+        {
+            // Another scan or an apply may have made a plan while this one waited.
+            if (_latest is null)
+                await ScanCoreAsync(_stopping).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogError(exception, "Season Posters could not finish its first scan.");
+            throw;
         }
         finally
         {
@@ -301,12 +395,21 @@ public sealed class PosterService(
                 plans[show.Key] = PosterPlanner.Plan(show, options, lookalikes, decided);
 
             var plan = new LibraryPlan(DateTimeOffset.UtcNow, shows.Select(show => plans[show.Key]).ToArray());
+            if (_latest is null && lookalikes.Missing.Count > 0)
+            {
+                _unfinished = plan with { IsUnfinished = true };
+                _anyPlan.TrySetResult();
+            }
+
             var roundEnd = roundStart + ((100 - roundStart) * 0.8m);
             if (lookalikes.Missing.Count == 0
                 || round == MaxLookalikeRounds
                 || await fingerprints.AddAsync(lookalikes.Missing, cancellationToken, progress?.Part(roundStart, roundEnd)).ConfigureAwait(false) == 0)
             {
                 _latest = plan;
+                _unfinished = null;
+                _anyPlan.TrySetResult();
+                _finishedPlan.TrySetResult();
                 _comparisons = comparisons.Keep();
                 progress?.Report(100);
                 return plan;

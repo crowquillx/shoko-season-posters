@@ -87,15 +87,44 @@ public class ApiController(
     ConfigurationProvider<SeasonPostersConfiguration> configuration) : ControllerBase
 {
     private const long MaxUploadBytes = 50 * 1024 * 1024;
+    private static readonly TimeSpan CheckWait = TimeSpan.FromSeconds(20);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     /// <summary>
     /// The plan without the posters to choose from, which are most of it: only how many there are, and the posters
     /// the page shows. <see cref="GetAlternatives"/> has the rest.
     /// </summary>
+    /// <param name="early">
+    /// Whether the unfinished plan of a first scan will do, marked with <c>checking</c>. Without it the answer waits for
+    /// the finished plan, so a page or script that does not know the mark never takes one for the other.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the request.</param>
     [HttpGet("plan")]
-    public async Task<ActionResult> GetPlan(CancellationToken cancellationToken)
-        => new CompressedJsonResult(ToDto(posters.Latest ?? await posters.ScanAsync(cancellationToken).ConfigureAwait(false)));
+    public async Task<ActionResult> GetPlan([FromQuery] bool early, CancellationToken cancellationToken)
+        => new CompressedJsonResult(ToDto(early
+            ? await posters.GetEarlyPlanAsync(cancellationToken).ConfigureAwait(false)
+            : posters.Latest ?? await posters.ScanAsync(cancellationToken).ConfigureAwait(false)));
+
+    /// <summary>
+    /// Answers as soon as the first scan's lookalike check is done, or after a while to say it is still going, so the
+    /// page asks again. Short waits get through proxies that cut off long ones.
+    /// </summary>
+    /// <param name="now">Whether to answer without waiting, to find out whether the server is back.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    [HttpGet("plan/check")]
+    public async Task<ContentResult> WaitForCheck([FromQuery] bool now, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return JsonResult(new { Checking = !await posters.WaitForFinishedPlanAsync(now ? TimeSpan.Zero : CheckWait, cancellationToken).ConfigureAwait(false), Failed = false });
+        }
+#pragma warning disable CA1031 // The scan logged it, and the page only needs to stop waiting. A failed request would have it try again.
+        catch (Exception exception) when (exception is not OperationCanceledException)
+#pragma warning restore CA1031
+        {
+            return JsonResult(new { Checking = false, Failed = true });
+        }
+    }
 
     /// <summary>
     /// The posters to choose from for one entry, or for the show or specials poster when there is no
@@ -109,7 +138,7 @@ public class ApiController(
         [FromQuery] bool specials,
         CancellationToken cancellationToken)
     {
-        var plan = posters.Latest ?? await posters.ScanAsync(cancellationToken).ConfigureAwait(false);
+        var plan = await posters.GetEarlyPlanAsync(cancellationToken).ConfigureAwait(false);
         return AlternativesDto(plan, showKey, seriesId, specials) is { } found
             ? new CompressedJsonResult(found)
             : NotFound("This is no longer in the plan.");
@@ -405,6 +434,7 @@ public class ApiController(
         return new
         {
             plan.CreatedAt,
+            Checking = plan.IsUnfinished,
             Shows = plan.Shows.Select(show => ToDto(show, applied.GetValueOrDefault(show.Key))),
         };
     }
