@@ -15,6 +15,7 @@ public sealed class PinBody
 
 public sealed class ApplyBody
 {
+    /// <summary>The shows to apply, or null for every show. An empty list applies none.</summary>
     public List<string>? ShowKeys { get; set; }
 }
 
@@ -208,7 +209,7 @@ public class ApiController(
     public async Task<ContentResult> Apply([FromBody] ApplyBody body, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(body);
-        var keys = body.ShowKeys is { Count: > 0 } ? body.ShowKeys.ToHashSet(StringComparer.Ordinal) : null;
+        var keys = body.ShowKeys?.ToHashSet(StringComparer.Ordinal);
         return JsonResult(await posters.ApplyAsync(keys, cancellationToken).ConfigureAwait(false));
     }
 
@@ -253,7 +254,7 @@ public class ApiController(
         SplitSeasonPolicy? split = null;
         if (!string.IsNullOrEmpty(body.SplitPolicy))
         {
-            if (!Enum.TryParse<SplitSeasonPolicy>(body.SplitPolicy, out var parsed))
+            if (!Enum.TryParse<SplitSeasonPolicy>(body.SplitPolicy, out var parsed) || !Enum.IsDefined(parsed))
                 return BadRequest("Unknown split season policy.");
             split = parsed;
         }
@@ -261,7 +262,7 @@ public class ApiController(
         ShowPosterMode? mode = null;
         if (!string.IsNullOrEmpty(body.ShowMode))
         {
-            if (!Enum.TryParse<ShowPosterMode>(body.ShowMode, out var parsed))
+            if (!Enum.TryParse<ShowPosterMode>(body.ShowMode, out var parsed) || !Enum.IsDefined(parsed))
                 return BadRequest("Unknown show poster mode.");
             mode = parsed;
         }
@@ -269,7 +270,7 @@ public class ApiController(
         ShowPosterText? text = null;
         if (!string.IsNullOrEmpty(body.ShowText))
         {
-            if (!Enum.TryParse<ShowPosterText>(body.ShowText, out var parsed))
+            if (!Enum.TryParse<ShowPosterText>(body.ShowText, out var parsed) || !Enum.IsDefined(parsed))
                 return BadRequest("Unknown show poster text setting.");
             text = parsed;
         }
@@ -277,7 +278,7 @@ public class ApiController(
         SpecialsPosterMode? specials = null;
         if (!string.IsNullOrEmpty(body.SpecialsMode))
         {
-            if (!Enum.TryParse<SpecialsPosterMode>(body.SpecialsMode, out var parsed))
+            if (!Enum.TryParse<SpecialsPosterMode>(body.SpecialsMode, out var parsed) || !Enum.IsDefined(parsed))
                 return BadRequest("Unknown specials poster setting.");
             specials = parsed;
         }
