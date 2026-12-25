@@ -5,6 +5,8 @@ namespace Shoko.SeasonPosters.Library;
 
 internal static class RemoteImages
 {
+    private const string TmdbImageHost = "image.tmdb.org";
+
     /// <summary>
     /// The source's own URL for an image, at <paramref name="size"/> where the source offers sizes, such as "w342" on
     /// TMDB. Null when the source has no URL template.
@@ -22,4 +24,9 @@ internal static class RemoteImages
         => images.GetTemplateUrlForSource(image.Source)?.Contains("/original/", StringComparison.Ordinal) == true
             ? Url(images, image, size)
             : null;
+
+    /// <summary>Whether the image comes from TMDB's own image server.</summary>
+    public static bool IsOnTmdb(IImageManager images, IImage image)
+        => Uri.TryCreate(Url(images, image, "original"), UriKind.Absolute, out var url)
+            && url.Host.Equals(TmdbImageHost, StringComparison.OrdinalIgnoreCase);
 }

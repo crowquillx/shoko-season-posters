@@ -25,25 +25,6 @@ public interface ILookalikes
     bool IsKnown(PosterCandidate poster);
 }
 
-/// <summary>Treats every pair of different images as different.</summary>
-public sealed class NoLookalikes : ILookalikes
-{
-    public static readonly NoLookalikes Instance = new();
-
-    private NoLookalikes()
-    {
-    }
-
-    public Likeness Compare(PosterCandidate first, PosterCandidate second)
-    {
-        ArgumentNullException.ThrowIfNull(first);
-        ArgumentNullException.ThrowIfNull(second);
-        return first.UniquenessKey == second.UniquenessKey ? Likeness.SameImage : Likeness.Different;
-    }
-
-    public bool IsKnown(PosterCandidate poster) => true;
-}
-
 /// <summary>
 /// The comparisons one scan makes, so each of its planning rounds only makes the new ones, and those an earlier scan
 /// left. Used by one thread at a time, but what <see cref="Keep"/> returns never changes, so any number can start from it.

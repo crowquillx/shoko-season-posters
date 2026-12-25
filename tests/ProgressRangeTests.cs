@@ -2,7 +2,7 @@ namespace Shoko.SeasonPosters.Tests;
 
 public sealed class ProgressRangeTests
 {
-    private sealed class Recorder : IProgress<decimal>
+    internal sealed class Recorder : IProgress<decimal>
     {
         public List<decimal> Values { get; } = [];
 

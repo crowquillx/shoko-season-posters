@@ -92,11 +92,11 @@ public sealed class LogoService(
         var best = LogoChooser.Choose(candidates, languages);
         var current = withImages.GetImages(new() { ImageType = ImageEntityType.Logo, IsPreferred = true, LinkedEntityImages = false });
         var assigned = store.Read(state => state.AssignedLogos.TryGetValue(series.LocalID, out var id) ? id : (Guid?)null);
-        var decision = LogoChooser.Decide(current.Count > 0 ? current[0].ID : null, assigned, best);
-        if (decision.Action is LogoAction.Keep)
+        var chosen = LogoChooser.Decide(current.Count > 0 ? current[0].ID : null, assigned, best);
+        if (chosen is null)
             return null;
 
-        var image = images.GetImageByID(decision.ImageId!.Value);
+        var image = images.GetImageByID(chosen.Value);
         if (image is null)
             return false;
         if (postponed is not null && !image.IsAvailable && ImageDownloads.FailedBefore(image.ID))

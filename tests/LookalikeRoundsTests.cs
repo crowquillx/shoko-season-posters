@@ -15,7 +15,7 @@ using Shoko.Abstractions.Metadata.Shoko;
 using Shoko.SeasonPosters.Imaging;
 using Shoko.SeasonPosters.Jellyfin;
 using Shoko.SeasonPosters.Library;
-using Fake = Shoko.SeasonPosters.Tests.LogoServiceTests.Fake;
+using Fake = Shoko.SeasonPosters.Tests.FingerprintServiceTests.Fake;
 
 namespace Shoko.SeasonPosters.Tests;
 

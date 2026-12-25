@@ -1,15 +1,7 @@
 namespace Shoko.SeasonPosters.Planning;
 
-public enum MatchKind
-{
-    Season,
-    Movie,
-    Unclear,
-}
-
 /// <summary>What an entry's TMDB links say it is.</summary>
 public sealed record SeriesMatch(
-    MatchKind Kind,
     string Label,
     string? SharedKey = null,
     IReadOnlyList<PosterCandidate>? Posters = null,
@@ -20,7 +12,7 @@ public static class SeriesMatcher
     /// <summary>
     /// Works out which TMDB season or movie an entry is. A movie-type entry looks at its movie links first,
     /// because it can appear as a Jellyfin season without having any TMDB season. Anything uncertain comes back
-    /// as <see cref="MatchKind.Unclear"/> rather than as a guess.
+    /// without a <see cref="SeriesMatch.SharedKey"/> rather than as a guess.
     /// </summary>
     public static SeriesMatch Match(SeriesFacts series, int minimumSeasonSharePercent)
     {
@@ -45,7 +37,7 @@ public static class SeriesMatcher
             var top = regularSeasons.OrderByDescending(season => season.EpisodeCount).ThenBy(season => season.Number).First();
             var total = regularSeasons.Sum(season => season.EpisodeCount);
             if (total > 0 && top.EpisodeCount * 100 >= total * minimumSeasonSharePercent)
-                return new SeriesMatch(MatchKind.Season, $"TMDB season {top.Number}", top.Key, top.Posters, DecisionReason.SeasonMatch);
+                return new SeriesMatch($"TMDB season {top.Number}", top.Key, top.Posters, DecisionReason.SeasonMatch);
             return Unclear("Spans several TMDB seasons", DecisionReason.MixedSeasons);
         }
 
@@ -60,8 +52,8 @@ public static class SeriesMatcher
     }
 
     private static SeriesMatch MovieMatch(MovieLink movie)
-        => new(MatchKind.Movie, $"TMDB movie: {movie.Title}", movie.Key, movie.Posters, DecisionReason.MovieMatch);
+        => new($"TMDB movie: {movie.Title}", movie.Key, movie.Posters, DecisionReason.MovieMatch);
 
     private static SeriesMatch Unclear(string label, DecisionReason reason)
-        => new(MatchKind.Unclear, label, Reason: reason);
+        => new(label, Reason: reason);
 }

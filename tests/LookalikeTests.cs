@@ -173,27 +173,27 @@ public class FingerprintTests
         => Assert.Null(FingerprintDecoder.Decode("<html>not an image</html>"u8.ToArray()));
 }
 
+/// <summary>Says which pairs look alike; every other pair is different.</summary>
+internal sealed class Lookalikes : ILookalikes
+{
+    private readonly Dictionary<(Guid, Guid), Likeness> _pairs = [];
+
+    public Lookalikes Same(PosterCandidate first, PosterCandidate second, Likeness likeness = Likeness.SameArtwork)
+    {
+        _pairs[(first.UniquenessKey, second.UniquenessKey)] = likeness;
+        _pairs[(second.UniquenessKey, first.UniquenessKey)] = likeness;
+        return this;
+    }
+
+    public Likeness Compare(PosterCandidate first, PosterCandidate second)
+        => first.UniquenessKey == second.UniquenessKey ? Likeness.SameImage : _pairs.GetValueOrDefault((first.UniquenessKey, second.UniquenessKey));
+
+    public bool IsKnown(PosterCandidate poster) => true;
+}
+
 public class LookalikePlanningTests
 {
     private static readonly string[] Languages = ["en", "none", "ja"];
-
-    /// <summary>Says which pairs look alike; every other pair is different.</summary>
-    private sealed class Lookalikes : ILookalikes
-    {
-        private readonly Dictionary<(Guid, Guid), Likeness> _pairs = [];
-
-        public Lookalikes Same(PosterCandidate first, PosterCandidate second, Likeness likeness = Likeness.SameArtwork)
-        {
-            _pairs[(first.UniquenessKey, second.UniquenessKey)] = likeness;
-            _pairs[(second.UniquenessKey, first.UniquenessKey)] = likeness;
-            return this;
-        }
-
-        public Likeness Compare(PosterCandidate first, PosterCandidate second)
-            => first.UniquenessKey == second.UniquenessKey ? Likeness.SameImage : _pairs.GetValueOrDefault((first.UniquenessKey, second.UniquenessKey));
-
-        public bool IsKnown(PosterCandidate poster) => true;
-    }
 
     private static PosterCandidate Poster(PosterKind kind, string? language = "en", double rating = 5)
     {
@@ -769,23 +769,8 @@ public class SpecialsAndSiloTests
 {
     private static readonly string[] Languages = ["en", "none", "ja"];
 
-    private sealed class Lookalikes : ILookalikes
-    {
-        private readonly HashSet<(Guid, Guid)> _same = [];
-
-        public Lookalikes Same(PosterCandidate first, PosterCandidate second)
-        {
-            _same.Add((first.UniquenessKey, second.UniquenessKey));
-            _same.Add((second.UniquenessKey, first.UniquenessKey));
-            return this;
-        }
-
-        public Likeness Compare(PosterCandidate first, PosterCandidate second)
-            => first.UniquenessKey == second.UniquenessKey ? Likeness.SameImage
-                : _same.Contains((first.UniquenessKey, second.UniquenessKey)) ? Likeness.SameArtwork : Likeness.Different;
-
-        public bool IsKnown(PosterCandidate poster) => true;
-    }
+    /// <summary>Treats every pair of different images as different.</summary>
+    private static readonly FingerprintLookalikes NoLookalikes = new(_ => null, LookalikePolicy.Off);
 
     private static PosterCandidate Poster(PosterKind kind, double rating = 5)
     {
@@ -800,7 +785,7 @@ public class SpecialsAndSiloTests
         => PosterPlanner.Plan(
             new ShowFacts("group:1", 1, "Group", series[0].Id, series, SplitSeasonPolicy.AniDbPoster, ShowPosterMode.JellyfinUpload, null, ShowPosterText.FollowLanguages, mode, pinned, siloOnly),
             new PlanOptions(Languages, 60),
-            lookalikes ?? NoLookalikes.Instance,
+            lookalikes ?? NoLookalikes,
             decided);
 
     [Fact]
@@ -883,7 +868,7 @@ public class SpecialsAndSiloTests
         var decided = series.Select(item => PosterPlanner.Plan(
                 new ShowFacts($"series:{item.Id}", null, item.Title, item.Id, [item], SplitSeasonPolicy.AniDbPoster, ShowPosterMode.JellyfinUpload),
                 new PlanOptions(Languages, 60),
-                NoLookalikes.Instance).Series.Single())
+                NoLookalikes).Series.Single())
             .ToDictionary(decision => decision.SeriesId);
 
         var plan = Plan(series, new Lookalikes().Same(second, sameArt), siloOnly: true, decided: decided);
@@ -905,7 +890,7 @@ public class SpecialsAndSiloTests
             var plan = PosterPlanner.Plan(
                 new ShowFacts("group:1", 1, "Group", 1, [series], SplitSeasonPolicy.AniDbPoster, mode, pinned.ImageId),
                 new PlanOptions(["ja"], 60, ["none"]),
-                NoLookalikes.Instance);
+                NoLookalikes);
 
             Assert.Equal(pinned.ImageId, plan.JellyfinPosterImageId);
             Assert.True(plan.ShowPoster!.IsPinned);
@@ -939,7 +924,7 @@ public class SpecialsAndSiloTests
                 var plan = PosterPlanner.Plan(
                     new ShowFacts("group:1", 1, "Group", 1, [series], split, ShowPosterMode.TmdbShowPosterOnMainSeason),
                     new PlanOptions(languages, 100),
-                    NoLookalikes.Instance);
+                    NoLookalikes);
 
                 Assert.Equal(english.ImageId, plan.Series.Single().ImageId);
                 Assert.Equal(DecisionReason.Pinned, plan.Series.Single().Reason);

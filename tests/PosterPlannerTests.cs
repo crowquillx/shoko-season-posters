@@ -32,7 +32,10 @@ public class PosterPlannerTests
         ShowPosterMode mode = ShowPosterMode.JellyfinUpload,
         int? main = null,
         Guid? pinnedShow = null)
-        => PosterPlanner.Plan(new ShowFacts("group:1", 1, "Group", main ?? series[0].Id, series, split, mode, pinnedShow), Languages, 60);
+        => PosterPlanner.Plan(
+            new ShowFacts("group:1", 1, "Group", main ?? series[0].Id, series, split, mode, pinnedShow),
+            new PlanOptions(Languages, 60),
+            new FingerprintLookalikes(_ => null, LookalikePolicy.Off));
 
     private static SeasonLink Season(int number, int episodes, params PosterCandidate[] posters)
         => new($"season-{number}", number, episodes, "show-1", posters);

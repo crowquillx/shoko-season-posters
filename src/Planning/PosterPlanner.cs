@@ -15,9 +15,6 @@ public static class PosterPlanner
     /// </summary>
     private const int LookaheadPerLookalike = 2;
 
-    public static ShowPlan Plan(ShowFacts show, IReadOnlyList<string> languages, int minimumSeasonSharePercent)
-        => Plan(show, new PlanOptions(languages, minimumSeasonSharePercent), NoLookalikes.Instance);
-
     /// <param name="show">The show to plan.</param>
     /// <param name="options">Settings for every show.</param>
     /// <param name="lookalikes">Says which posters look alike.</param>
@@ -204,11 +201,11 @@ public static class PosterPlanner
     {
         var languages = options.Languages;
         var match = SeriesMatcher.Match(series, options.MinimumSeasonSharePercent);
-        if (match is { Kind: MatchKind.Unclear })
+        if (match.SharedKey is not { } sharedKey)
             return Fallback(series, match.Label, match.Reason, languages, used, lookalikes);
 
         var posters = PosterRanking.Rank(match.Posters ?? [], languages);
-        var isLaterPart = owners[match.SharedKey!] != series.Id;
+        var isLaterPart = owners[sharedKey] != series.Id;
         if (!isLaterPart)
         {
             // The same artwork in another language or without text is still this season's poster, so it beats AniDB.
@@ -348,13 +345,7 @@ public static class PosterPlanner
     }
 
     private static IReadOnlyList<PosterCandidate> SpecialsPosters(IReadOnlyList<SeriesFacts> ordered, SeriesFacts? main, IReadOnlyList<string> languages)
-    {
-        var sources = main is null ? ordered : [main, .. ordered.Where(series => series.Id != main.Id)];
-        return sources
-            .SelectMany(series => PosterRanking.Rank(series.Shows.SelectMany(link => link.SpecialsPosters ?? []), languages))
-            .DistinctBy(poster => poster.UniquenessKey)
-            .ToArray();
-    }
+        => LinkedPosters(ordered, main, languages, link => link.SpecialsPosters ?? []);
 
     private static IReadOnlyList<PosterCandidate> SpecialsPosterAlternatives(IReadOnlyList<SeriesFacts> ordered, SeriesFacts? main, IReadOnlyList<string> languages, IReadOnlyList<string> showLanguages)
         => SpecialsPosters(ordered, main, languages)
@@ -400,10 +391,13 @@ public static class PosterPlanner
 
     /// <summary>The main entry's own TMDB show comes first, so a group led by a movie can still find a show poster elsewhere.</summary>
     private static IReadOnlyList<PosterCandidate> ShowPosters(IReadOnlyList<SeriesFacts> ordered, SeriesFacts? main, IReadOnlyList<string> languages)
+        => LinkedPosters(ordered, main, languages, link => link.Posters);
+
+    private static IReadOnlyList<PosterCandidate> LinkedPosters(IReadOnlyList<SeriesFacts> ordered, SeriesFacts? main, IReadOnlyList<string> languages, Func<ShowLink, IEnumerable<PosterCandidate>> posters)
     {
         var sources = main is null ? ordered : [main, .. ordered.Where(series => series.Id != main.Id)];
         return sources
-            .SelectMany(series => PosterRanking.Rank(series.Shows.SelectMany(link => link.Posters), languages))
+            .SelectMany(series => PosterRanking.Rank(series.Shows.SelectMany(posters), languages))
             .DistinctBy(poster => poster.UniquenessKey)
             .ToArray();
     }

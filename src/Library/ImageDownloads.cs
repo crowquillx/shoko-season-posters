@@ -33,7 +33,6 @@ internal static class ImageDownloads
     /// </summary>
     private static readonly TimeSpan PauseAfterFailure = TimeSpan.FromSeconds(1);
 
-    private const string TmdbImageHost = "image.tmdb.org";
     private static readonly AsyncLocal<Run?> _current = new();
 
     /// <summary>
@@ -69,7 +68,7 @@ internal static class ImageDownloads
     {
         var missing = imageIds.Distinct().Select(id => images.GetImageByID(id)).OfType<IImage>().Where(image => !image.IsAvailable).FailedLast(image => image.ID).ToArray();
         var done = 0;
-        var lanes = missing.ToLookup(image => IsOnTmdb(images, image));
+        var lanes = missing.ToLookup(image => RemoteImages.IsOnTmdb(images, image));
         await Task.WhenAll(RunAsync(lanes[true], TmdbParallelism), RunAsync(lanes[false], Parallelism)).ConfigureAwait(false);
         progress.Report(100);
 
@@ -118,10 +117,6 @@ internal static class ImageDownloads
             logger.LogWarning("Season Posters stopped downloading from {Source} for now, after {Count} failures in a row. The next run tries again.", image.Source, FailuresBeforeGivingUp);
         return false;
     }
-
-    private static bool IsOnTmdb(IImageManager images, IImage image)
-        => Uri.TryCreate(RemoteImages.Url(images, image, "original"), UriKind.Absolute, out var url)
-            && url.Host.Equals(TmdbImageHost, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Whether the source gave no usable answer, rather than one about this image, such as 404, or a disk that is full.</summary>
     private static bool IsSourceDown(Exception exception) => exception switch

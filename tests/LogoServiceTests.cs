@@ -1,5 +1,3 @@
-using System.Reflection;
-using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging.Abstractions;
 using Shoko.Abstractions.Config;
 using Shoko.Abstractions.Config.Services;
@@ -7,6 +5,7 @@ using Shoko.Abstractions.Metadata.Image;
 using Shoko.Abstractions.Metadata.Image.Options;
 using Shoko.Abstractions.Metadata.Services;
 using Shoko.Abstractions.Metadata.Shoko;
+using Fake = Shoko.SeasonPosters.Tests.FingerprintServiceTests.Fake;
 
 namespace Shoko.SeasonPosters.Tests;
 
@@ -48,13 +47,7 @@ public sealed class LogoServiceTests : IDisposable
             Assert.Equal(before, File.ReadAllText(path));
             return ++set == 3 && stopsHalfway ? throw new OperationCanceledException() : null;
         });
-        var information = (ConfigurationInfo)RuntimeHelpers.GetUninitializedObject(typeof(ConfigurationInfo));
-        var configuration = Fake.Of<IConfigurationService>((method, _) => method switch
-        {
-            "GetConfigurationInfo" => information,
-            "Load" => new SeasonPostersConfiguration { LogoLanguages = "en" },
-            _ => null,
-        });
+        var configuration = Fake.Of<IConfigurationService>((method, _) => method == "Load" ? new SeasonPostersConfiguration { LogoLanguages = "en" } : null);
         var service = new LogoService(
             Fake.Of<IMetadataService>((_, _) => series),
             images,
@@ -70,21 +63,5 @@ public sealed class LogoServiceTests : IDisposable
 
         Assert.Equal([path], Directory.GetFiles(_directory));
         Assert.Equal(stopsHalfway ? [1, 2] : [1, 2, 3, 4], new StateStore(path).Read(state => state.AssignedLogos.Keys.Order().ToArray()));
-    }
-
-    /// <summary>Answers an interface's members by name.</summary>
-    public class Fake : DispatchProxy
-    {
-        private Func<string, object?[], object?> _answer = null!;
-
-        internal static T Of<T>(Func<string, object?[], object?> answer)
-            where T : class
-        {
-            var proxy = Create<T, Fake>();
-            ((Fake)(object)proxy)._answer = answer;
-            return proxy;
-        }
-
-        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => _answer(targetMethod!.Name, args ?? []);
     }
 }

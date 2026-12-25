@@ -294,17 +294,9 @@ public sealed class JellyfinShowPosters(
             if (!image.IsAvailable && !await images.TryDownloadAsync(image, logger).ConfigureAwait(false))
                 return UploadResult.Failed;
 
-            var stream = image.GetStream();
-            if (stream is null)
+            var bytes = await image.ReadBytesAsync(cancellationToken).ConfigureAwait(false);
+            if (bytes is null)
                 return UploadResult.Failed;
-
-            byte[] bytes;
-            await using (stream.ConfigureAwait(false))
-            {
-                using var buffer = new MemoryStream();
-                await stream.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
-                bytes = buffer.ToArray();
-            }
 
             await client.UploadPrimaryImageAsync(url, key, itemId, bytes, image.ContentType, cancellationToken).ConfigureAwait(false);
             var after = await client.GetShowAsync(url, key, itemId, cancellationToken).ConfigureAwait(false);

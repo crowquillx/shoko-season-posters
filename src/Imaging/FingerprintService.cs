@@ -38,7 +38,6 @@ public sealed class FingerprintService
 
     /// <summary>How many posters are decoded at once, which is what works the server.</summary>
     private const int Decodes = 4;
-    private const string TmdbImageHost = "image.tmdb.org";
     private const int DownloadAttempts = 4;
     private static readonly TimeSpan LongestRetryDelay = TimeSpan.FromSeconds(30);
     private const long MaxDownloadBytes = 20 * 1024 * 1024;
@@ -105,9 +104,6 @@ public sealed class FingerprintService
 
     /// <summary>The least time between saves during a long run, which is about what a crash costs unless the disk is slow.</summary>
     internal TimeSpan SaveInterval { get; init; } = TimeSpan.FromSeconds(10);
-
-    /// <summary>False once decoding has failed for want of Magick.NET, after which no more fingerprints are made.</summary>
-    public bool CanDecode => !_decoderMissing;
 
     public PosterFingerprint? Find(Guid uniquenessKey)
     {
@@ -201,8 +197,7 @@ public sealed class FingerprintService
 
     private bool IsTmdbDownload(Guid imageId)
         => _images.GetImageByID(imageId) is { IsAvailable: false } image
-            && Uri.TryCreate(ThumbnailUrl(image), UriKind.Absolute, out var url)
-            && url.Host.Equals(TmdbImageHost, StringComparison.OrdinalIgnoreCase);
+            && RemoteImages.IsOnTmdb(_images, image);
 
     private string? ThumbnailUrl(IImage image) => RemoteImages.Url(_images, image, "w185");
 
@@ -215,7 +210,7 @@ public sealed class FingerprintService
             if (image is null)
                 return (null, Failure.Permanent);
 
-            var data = image.IsAvailable ? await ReadLocalAsync(image, cancellationToken).ConfigureAwait(false) : null;
+            var data = image.IsAvailable ? await image.ReadBytesAsync(cancellationToken).ConfigureAwait(false) : null;
             var failure = Failure.Permanent;
             if (data is null && ThumbnailUrl(image) is { } url)
                 (data, failure) = await DownloadAsync(url, cancellationToken).ConfigureAwait(false);
@@ -264,20 +259,6 @@ public sealed class FingerprintService
             }
 
             return null;
-        }
-    }
-
-    private static async Task<byte[]?> ReadLocalAsync(IImage image, CancellationToken cancellationToken)
-    {
-        var stream = image.GetStream();
-        if (stream is null)
-            return null;
-
-        await using (stream.ConfigureAwait(false))
-        {
-            using var buffer = new MemoryStream();
-            await stream.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
-            return buffer.ToArray();
         }
     }
 

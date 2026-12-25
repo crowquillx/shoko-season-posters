@@ -370,7 +370,7 @@ public sealed class JellyfinShowPostersTests : IDisposable
                     providers["shoko group"] = group;
                 if (Number(30) is { } series)
                     providers["Shoko Series"] = series;
-                return new JellyfinShow($"{index}", "", providers, null);
+                return new JellyfinShow($"{index}", providers, null);
             }).ToArray();
             var index = new JellyfinShowIndex(shows);
             var movies = Enumerable.Range(0, 8).Select(_ => random.Next(30)).ToHashSet();
