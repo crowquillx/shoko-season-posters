@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Shoko.Abstractions.Config;
@@ -15,6 +16,7 @@ using Shoko.SeasonPosters.Imaging;
 using Shoko.SeasonPosters.Jellyfin;
 using Shoko.SeasonPosters.Library;
 using Shoko.SeasonPosters.Planning;
+using Shoko.SeasonPosters.Web;
 using Fake = Shoko.SeasonPosters.Tests.FingerprintServiceTests.Fake;
 
 namespace Shoko.SeasonPosters.Tests;
@@ -43,6 +45,21 @@ public sealed class PosterServiceTests : IDisposable
 
         Assert.Equal([path], Directory.GetFiles(_directory));
         Assert.Equal(Poster, new StateStore(path).Read(state => state.Assigned[7]));
+    }
+
+    [Fact]
+    public async Task AShowSettingWithAnUnknownNumberIsRefused()
+    {
+        var store = Store();
+        var controller = Controller(store);
+        ShowSettingsBody[] unknown = [new() { SplitPolicy = "7" }, new() { ShowMode = "7" }, new() { ShowText = "7" }, new() { SpecialsMode = "7" }];
+
+        foreach (var body in unknown)
+            Assert.IsType<BadRequestObjectResult>(await controller.UpdateShow("group:3", body, CancellationToken.None));
+        Assert.Empty(store.Read(state => state.Shows.Keys.ToArray()));
+
+        Assert.IsType<NoContentResult>(await controller.UpdateShow("group:3", new ShowSettingsBody { ShowMode = nameof(ShowPosterMode.SameAsMainSeason) }, CancellationToken.None));
+        Assert.Equal(ShowPosterMode.SameAsMainSeason, store.Read(state => state.Shows["group:3"].ShowMode));
     }
 
     [Fact]
@@ -172,6 +189,8 @@ public sealed class PosterServiceTests : IDisposable
 
         public void Dispose() => _finish.Dispose();
     }
+
+    private static ApiController Controller(StateStore store) => new(Service(store), null!, null!, null!);
 
     /// <summary>A library of one group with one series, whose only poster is AniDB's.</summary>
     private static PosterService Service(StateStore store, CheckedLibrary? check = null, CancellationToken stopping = default)
